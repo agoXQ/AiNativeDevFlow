@@ -1,0 +1,130 @@
+{
+  "version": 1,
+  "change": "customize-stage-skills",
+  "approvals": [
+    {
+      "action": "td",
+      "scope": "e3c31b0704b9904ecd8d57808bcc8803e5d34d5c6d0f222677879ef6adea0f53",
+      "date": "2026-12-12",
+      "reference": "用户在 PRD v1 评审请求后回复“嗯”",
+      "status": "approved"
+    },
+    {
+      "action": "coding",
+      "scope": "69b763147e0e770c83681088041e6c343cea8d487c4866ade73327366bdc06ca",
+      "date": "2026-12-12",
+      "reference": "用户对 TD v1 评审回复“可以”",
+      "status": "approved"
+    },
+    {
+      "action": "prepare-release",
+      "date": "2026-12-12",
+      "status": "approved",
+      "scope": "4c5a8ba80631b8240fd51be4fb92342fb90c1a2fc6aab9011ce13acb03efb079",
+      "reference": "用户回复“验收完成”",
+      "repo": "AiNativeDevFlow"
+    },
+    {
+      "action": "production",
+      "date": "2026-12-12",
+      "status": "approved",
+      "scope": "459ed10d61f40ce9713df62fe334018f0ce207e7ca808cea545ce21281d723f9",
+      "reference": "用户要求“然后推送到云端去”",
+      "repo": "AiNativeDevFlow"
+    }
+  ],
+  "deliveries": {
+    "AiNativeDevFlow": {
+      "environment": "github.com/agoXQ/AiNativeDevFlow main",
+      "artifact": "4c5a8ba80631b8240fd51be4fb92342fb90c1a2fc6aab9011ce13acb03efb079"
+    }
+  },
+  "checks": {
+    "AC-1.1": "pass",
+    "AC-1.2": "pass",
+    "AC-2.1": "pass",
+    "AC-2.2": "pass",
+    "AC-2.3": "pass",
+    "AC-2.4": "pass",
+    "AC-3.1": "pass",
+    "AC-3.2": "pass",
+    "AC-3.3": "pass",
+    "AC-4.1": "pass",
+    "AC-4.2": "pass",
+    "AC-4.3": "pass"
+  },
+  "tasks": {
+    "1.1": {
+      "red": "assertion",
+      "green": "pass",
+      "regression": "pass",
+      "evidence": "coding.md 1.1"
+    },
+    "1.2": {
+      "red": "assertion",
+      "green": "pass",
+      "regression": "pass",
+      "evidence": "coding.md 1.2"
+    },
+    "1.3": {
+      "red": "assertion",
+      "green": "pass",
+      "regression": "pass",
+      "evidence": "coding.md 1.3"
+    },
+    "1.4": {
+      "red": "assertion",
+      "green": "pass",
+      "regression": "pass",
+      "evidence": "coding.md 1.4"
+    },
+    "2.1": {
+      "red": "assertion",
+      "green": "pass",
+      "regression": "pass",
+      "evidence": "coding.md 2.1"
+    },
+    "2.2": {
+      "red": "assertion",
+      "green": "pass",
+      "regression": "pass",
+      "evidence": "coding.md 2.2"
+    },
+    "2.3": {
+      "red": "assertion",
+      "green": "pass",
+      "regression": "pass",
+      "evidence": "coding.md 2.3"
+    },
+    "3.1": {
+      "red": "scenario",
+      "green": "pass",
+      "regression": "pass",
+      "evidence": "coding.md 3.1"
+    },
+    "3.2": {
+      "red": "scenario",
+      "green": "pass",
+      "regression": "pass",
+      "evidence": "coding.md 3.2"
+    },
+    "3.3": {
+      "red": "scenario",
+      "green": "pass",
+      "regression": "pass",
+      "evidence": "coding.md 3.3"
+    },
+    "3.4": {
+      "red": "scenario",
+      "green": "pass",
+      "regression": "pass",
+      "evidence": "coding.md 3.4"
+    },
+    "3.5": {
+      "red": "scenario",
+      "green": "pass",
+      "regression": "pass",
+      "evidence": "coding.md 3.5"
+    }
+  }
+}
