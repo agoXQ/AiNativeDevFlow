@@ -1,0 +1,130 @@
+{
+  "version": 1,
+  "change": "add-framework-cli",
+  "approvals": [
+    {
+      "action": "td",
+      "scope": "6b29673b7695003993469453e9cb3b1c3fe3fd1e07379c2807493ba74d364a1e",
+      "date": "2026-12-12",
+      "reference": "用户确认 PRD v2，回复“可以”",
+      "status": "approved"
+    },
+    {
+      "action": "coding",
+      "scope": "4bbd5fb8d6241af76727fc753a5f1bc588e43e034393031f709f95b66e25f454",
+      "date": "2026-12-12",
+      "reference": "用户对 DF-007 TD v1 回复“可以”",
+      "status": "approved"
+    },
+    {
+      "action": "prepare-release",
+      "date": "2026-12-12",
+      "status": "approved",
+      "scope": "d8f3669f8c7a441392824e1e2386fc0e05cbc314629d07f2625d30cc00667812",
+      "reference": "用户对 DF-007 验收回复“确认”",
+      "repo": "AiNativeDevFlow"
+    },
+    {
+      "action": "production",
+      "date": "2026-12-12",
+      "status": "approved",
+      "scope": "e9e17cec9dfc0c9a8e04995b1196ac7b681398c9391b4196ee3e6fd3bfb5386f",
+      "reference": "用户确认云端发布、远端安装验证与归档",
+      "repo": "AiNativeDevFlow"
+    }
+  ],
+  "tasks": {
+    "1.1": {
+      "red": "assertion",
+      "green": "pass",
+      "regression": "pass",
+      "evidence": "coding.md 1.1"
+    },
+    "1.2": {
+      "red": "assertion",
+      "green": "pass",
+      "regression": "pass",
+      "evidence": "coding.md 1.2"
+    },
+    "1.3": {
+      "red": "assertion",
+      "green": "pass",
+      "regression": "pass",
+      "evidence": "coding.md 1.3"
+    },
+    "2.1": {
+      "red": "assertion",
+      "green": "pass",
+      "regression": "pass",
+      "evidence": "coding.md 2.1"
+    },
+    "2.2": {
+      "red": "assertion",
+      "green": "pass",
+      "regression": "pass",
+      "evidence": "coding.md 2.2"
+    },
+    "2.3": {
+      "red": "assertion",
+      "green": "pass",
+      "regression": "pass",
+      "evidence": "coding.md 2.3"
+    },
+    "2.4": {
+      "red": "assertion",
+      "green": "pass",
+      "regression": "pass",
+      "evidence": "coding.md 2.4"
+    },
+    "3.1": {
+      "red": "assertion",
+      "green": "pass",
+      "regression": "pass",
+      "evidence": "coding.md 3.1"
+    },
+    "3.2": {
+      "red": "assertion",
+      "green": "pass",
+      "regression": "pass",
+      "evidence": "coding.md 3.2"
+    },
+    "3.3": {
+      "red": "assertion",
+      "green": "pass",
+      "regression": "pass",
+      "evidence": "coding.md 3.3"
+    },
+    "3.4": {
+      "red": "scenario",
+      "green": "pass",
+      "regression": "pass",
+      "evidence": "coding.md 3.4"
+    }
+  },
+  "checks": {
+    "AC-1.1": "pass",
+    "AC-1.2": "pass",
+    "AC-1.3": "pass",
+    "AC-1.4": "pass",
+    "AC-2.1": "pass",
+    "AC-2.2": "pass",
+    "AC-2.3": "pass",
+    "AC-2.4": "pass",
+    "AC-2.5": "pass",
+    "AC-2.6": "pass",
+    "AC-2.7": "pass",
+    "AC-3.1": "pass",
+    "AC-3.2": "pass",
+    "AC-3.3": "pass",
+    "AC-3.4": "pass",
+    "AC-3.5": "pass",
+    "AC-3.6": "pass",
+    "AC-3.7": "pass"
+  },
+  "deliveries": {
+    "AiNativeDevFlow": {
+      "environment": "github.com/agoXQ/AiNativeDevFlow main",
+      "artifact": "d8f3669f8c7a441392824e1e2386fc0e05cbc314629d07f2625d30cc00667812"
+    }
+  }
+}

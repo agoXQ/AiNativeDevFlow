@@ -5,6 +5,12 @@ import json
 from pathlib import Path
 import re
 import sys
+
+if __name__ == "__main__" and sys.argv[1:2] and sys.argv[1] not in ("inspect", "check"):
+    sys.dont_write_bytecode = True
+    from installer import main as install_main
+    sys.exit(install_main())
+
 try:
     import yaml
 except ImportError:
