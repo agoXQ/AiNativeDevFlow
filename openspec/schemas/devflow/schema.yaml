@@ -1,0 +1,56 @@
+name: devflow
+version: 1
+description: DDD 与 TDD 五阶段开发流程
+artifacts:
+  - id: proposal
+    generates: "proposal.md"
+    description: 背景与价值
+    template: proposal.md
+    instruction: 遵循 AGENTS.md 和 devflow-prd 的要求。
+    requires: []
+  - id: prd
+    generates: "prd.md"
+    description: 用户目标与非目标
+    template: prd.md
+    instruction: 遵循 AGENTS.md 和 devflow-prd 的要求。
+    requires: [proposal]
+  - id: specs
+    generates: "specs/**/*.md"
+    description: ADDED Requirements
+    template: specs.md
+    instruction: 遵循 AGENTS.md 和 devflow-prd 的要求。按 specs/<capability>/spec.md 写入。
+    requires: [prd]
+  - id: design
+    generates: "design.md"
+    description: 统一语言与上下文
+    template: design.md
+    instruction: 遵循 AGENTS.md 和 devflow-td 的要求。
+    requires: [specs]
+  - id: tasks
+    generates: "tasks.md"
+    description: 1. 行为切片
+    template: tasks.md
+    instruction: 遵循 AGENTS.md 和 devflow-td 的要求。
+    requires: [design]
+  - id: coding
+    generates: "coding.md"
+    description: 实现版本与范围
+    template: coding.md
+    instruction: 遵循 AGENTS.md 和 devflow-coding 的要求。
+    requires: [tasks]
+  - id: test
+    generates: "test-report.md"
+    description: 环境与版本
+    template: test.md
+    instruction: 遵循 AGENTS.md 和 devflow-test 的要求。
+    requires: [coding]
+  - id: deploy
+    generates: "release.md"
+    description: 版本与目标环境
+    template: deploy.md
+    instruction: 遵循 AGENTS.md 和 devflow-deploy 的要求。
+    requires: [test]
+apply:
+  requires: [tasks]
+  tracks: tasks.md
+  instruction: 核实技术评审记录后按 devflow-coding 执行。
