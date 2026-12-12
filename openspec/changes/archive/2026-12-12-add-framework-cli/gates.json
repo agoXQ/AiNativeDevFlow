@@ -124,7 +124,9 @@
   "deliveries": {
     "AiNativeDevFlow": {
       "environment": "github.com/agoXQ/AiNativeDevFlow main",
-      "artifact": "d8f3669f8c7a441392824e1e2386fc0e05cbc314629d07f2625d30cc00667812"
+      "artifact": "d8f3669f8c7a441392824e1e2386fc0e05cbc314629d07f2625d30cc00667812",
+      "status": "success",
+      "smoke": "pass"
     }
   }
 }
