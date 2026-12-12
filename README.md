@@ -1,62 +1,219 @@
 # AiNativeDevFlow
 
-基于 DDD 领域设计和 TDD 测试驱动开发的 AI 研发流程。用 OpenSpec 管理变更，用五个仓库级 Skill 执行 PRD、TD、Coding、Test、Deploy。
+AiNativeDevFlow 帮团队在 Git 项目里用 Codex 开发需求。你负责确认需求、技术方案、验收结果和发布目标。Codex 按仓库里的指引编写规格、实现代码、运行测试并保存交接记录。
 
-## 开始使用
+**第一次使用**，先[安装工具](#安装工具)，再[接入项目](#接入项目)。**仓库已经接入**，准备好依赖后可直接[开始第一个需求](#开始第一个需求)。
 
-在仓库根目录打开 Codex，提出需求并指定从 PRD 开始。首次使用需安装 OpenSpec CLI，本仓库已在 1.13.1 验证。手动启动示例如下。
+[五阶段流程](#五阶段流程) · [命令速查](#命令速查) · [自定义部署](#自定义部署) · [升级与恢复](#升级与恢复) · [常见问题](#常见问题)
+
+## 安装工具
+
+以下命令适用于 macOS 和 Linux 的 Bash 或 Zsh。先准备 Git、Python 3.9+、Node.js 20.19+ 和 npm。示例使用本项目验证过的 OpenSpec CLI 1.13.1。访问框架仓库需要相应的 Git 读取权限。
+
+### 1. 准备 OpenSpec
+
+已有可用的 OpenSpec 时，跳过安装命令。
 
 ```sh
-openspec schema validate devflow
-openspec new change add-pattern-screening
-cp review-template.md openspec/changes/add-pattern-screening/review.md
-openspec status --change add-pattern-screening
-openspec instructions proposal --change add-pattern-screening
+npm install -g @fission-ai/openspec@1.13.1
+openspec --version
 ```
 
-编写规格后运行 `openspec validate add-pattern-screening --strict`。后续按 [阶段与审批规则](AGENTS.md) 执行。每个需求在 openspec/changes/ 中单独记录，归档后正式规格位于 openspec/specs/。
+### 2. 安装本地启动器
 
-## 接入其他仓库
-
-在框架检出的根目录配置一次启动器。使用带 PyYAML 6.x 的 Python 3.9+，另需 Git 与 OpenSpec。以下 PATH 设置在当前 shell 有效。
+在存放项目的目录执行。已有框架检出时，直接进入该目录，从创建虚拟环境开始。
 
 ```sh
+git clone https://github.com/agoXQ/AiNativeDevFlow.git
+cd AiNativeDevFlow
+python3 -m venv .venv
+source .venv/bin/activate
 python3 -m pip install -r requirements.txt
 export PATH="$PWD/bin:$PATH"
-cd /path/to/business-repo
+devflow --help
+```
+
+帮助中应能看到 `init`、`update`、`version`、`doctor`、`inspect` 和 `check`。保留这份框架检出，`devflow` 从这里启动。
+
+上面的环境设置只在当前终端生效。打开新终端时，用框架的实际路径替换下面的示例路径。启动器使用 PATH 中的 `python3`，该解释器需要能导入 PyYAML 6.x。
+
+```sh
+export DEVFLOW_HOME="$HOME/Projects/AiNativeDevFlow"
+source "$DEVFLOW_HOME/.venv/bin/activate"
+export PATH="$DEVFLOW_HOME/bin:$PATH"
+```
+
+<details>
+<summary>团队成员只需要使用已接入的仓库？</summary>
+
+如果项目已提交框架文件，可以在业务仓根目录使用自己的 Python 虚拟环境安装依赖，直接运行项目内的脚本，无需再次克隆框架或执行 `init`。
+
+```sh
+python3 -m pip install -r .devflow/requirements.txt
+python3 scripts/devflow.py doctor
+python3 scripts/devflow.py inspect
+```
+
+下文的 `devflow` 都可以替换成 `python3 scripts/devflow.py`。如果 Codex 使用另一个 Python 环境，请确认该环境也能加载 PyYAML。
+
+</details>
+
+## 接入项目
+
+**切换到业务仓库根目录**。首次试用可以先在临时仓库练习，下面两行会创建并进入一个空白 Git 仓库。
+
+```sh
+demo="$(mktemp -d)"
+git init -q "$demo" && cd "$demo"
+```
+
+先预览，检查 `source`、目标提交 `to`、文件清单 `changes` 和冲突 `conflicts`。预览会访问 Git 来源，但不会写入目标项目。
+
+```sh
 devflow init --dry-run
+```
+
+确认计划后执行安装和检查。
+
+```sh
 devflow init
 devflow doctor
 devflow version
+devflow inspect
+openspec schema validate devflow
+git status --short
 ```
 
-已有项目从工作树根目录运行 `devflow update`。默认来源为 [AiNativeDevFlow](https://github.com/agoXQ/AiNativeDevFlow)，init 和 update 每次都获取远端默认分支最新提交。已安装项目也可使用 python3 scripts/devflow.py update。首次安装由框架仓启动，项目升级不会更改外部启动器。可用 --root 显式指定目标工作树。安装结果由维护者审查后随项目提交。
+安装成功后，`doctor` 返回 `status: ok`，`version` 显示实际安装的完整提交号，`inspect` 列出五个阶段各自使用的 Skill。真实项目中，请审查并提交安装产生的文件和锁文件，方便团队复用。CLI 不会替你暂存或提交。
+
+| 项目里的文件 | 用途 | 如何维护 |
+|---|---|---|
+| `AGENTS.md` | Codex 的流程入口 | 项目规则写在 `devflow:begin` 和 `devflow:end` 标记之外 |
+| `.agents/skills/devflow-*/` | 五个默认阶段的指引与示例 | 框架管理，项目定制放入 `.devflow/skills/` |
+| `.devflow/lock.yaml` | 已安装的提交与文件摘要 | 随项目提交，由 CLI 更新 |
+| `.devflow/config.yaml` | 可选的项目级 Skill 选择 | 需要定制时自行创建 |
+| `openspec/schemas/devflow/` | 变更的产物顺序与模板 | 框架管理 |
+| `openspec/changes/`、`openspec/specs/` | 进行中的工作、归档和生效规格 | 随业务需求维护 |
+
+## 开始第一个需求
+
+在**已接入的业务仓库**中打开 Codex。可以直接发送下面这段话。
+
+> 按 AGENTS.md 启动一个新需求，变更名为 add-csv-export。用户希望将筛选后的订单导出为 CSV。请先检查现有导出能力，明确导出范围、空结果和权限不足时的行为。使用 devflow schema，只完成 PRD 和验收场景，等我评审。
+
+第一轮先看 `openspec/changes/add-csv-export/prd.md` 和 `specs/`。检查场景是否可验证。例如，筛选后只剩 3 条记录，导出文件应只有这 3 条数据和表头。若范围有误，直接告诉 Codex 哪一条需要修改。
+
+确认后可以回复“PRD v1 通过，请进入技术设计”。设计通过后再授权编码。中途换会话时，可以说“继续 add-csv-export，先读 review.md 和 gates.json，说明已完成的任务和下一步”。
+
+<details>
+<summary>也可以手动创建同一个示例变更。Codex 已创建时跳过此步骤。</summary>
+
+以下命令仅用于全新变更，请勿覆盖已有审批记录。
 
 ```sh
-devflow update --dry-run --json
-devflow update --version <完整提交号或标签>
-devflow init --locked
-devflow init --source /path/to/framework
+openspec new change add-csv-export --schema devflow
+cp review-template.md openspec/changes/add-csv-export/review.md
+printf '%s\n' '{"version":1,"change":"add-csv-export","approvals":[],"tasks":{},"checks":{},"deliveries":{}}' > openspec/changes/add-csv-export/gates.json
+openspec instructions proposal --change add-csv-export
 ```
 
-首次发布本 CLI 之前的框架提交不含安装模块，不能作为安装源。尚未发布时可在独立测试仓提交框架快照并指定 --source。详见 [冲突处理与恢复](FLOW.md)。
+创建变更只会准备工作目录。将变更名交给 Codex，让它按模板填写需求与规格。
 
-## 自定义阶段
+</details>
 
-在已接入的项目中检查有效指引。
+查看当前进度，或者检查是否已满足进入技术设计的条件。
 
 ```sh
-python3 scripts/devflow.py inspect --root .
+openspec status --change add-csv-export
+devflow check --change add-csv-export --action td --json
 ```
 
-例如只替换部署步骤，在目标仓库的 .devflow/config.yaml 写入以下配置，并提供 .devflow/skills/deploy/SKILL.md。其他仓库没有配置时继续使用默认流程。
+尚未完成 PRD 或评审时，`allowed: false` 是预期结果。`missing` 会列出缺少的材料或决定。OpenSpec 显示文件已完成，不代表用户已经批准。填写规格后可运行 `openspec validate add-csv-export --strict`。
+
+## 五阶段流程
+
+| 阶段 | Codex 的工作 | 你需要确认什么 |
+|---|---|---|
+| PRD 产品需求 | 核对已有能力，编写 `proposal.md`、`prd.md` 与验收场景 | 目标、范围和验收条件 |
+| TD 技术设计 | 用领域驱动设计（DDD）明确业务规则和接口，生成 `design.md` 与 `tasks.md` | 设计、风险和任务拆分 |
+| Coding 编码 | 按测试驱动开发（TDD）先验证预期失败，再实现和重构，在 `coding.md` 保存证据 | 发生范围或设计变化时重新评审 |
+| Test 测试 | 对照验收场景回归，区分通过、失败、阻塞和未执行，生成 `test-report.md` | 验收对应版本 |
+| Deploy 发布 | 准备 `release.md`，核对环境、制品和回滚方案，验证交付后归档 | 生产操作前明确授权目标和版本 |
+
+`review.md` 保存用户决定及交接说明，`gates.json` 索引对应版本和证据。`check` 只检查记录，不验证审批人的身份，也不会执行部署。详细规则见 [AGENTS.md](AGENTS.md) 和 [FLOW.md](FLOW.md)。
+
+## 命令速查
+
+| 命令 | 使用场景 |
+|---|---|
+| `devflow init` | 首次安装。重复运行也会检查最新版本 |
+| `devflow update --dry-run` | 预览已接入项目的升级或回退 |
+| `devflow update` | 应用最新版本，未接入时会提示先初始化 |
+| `devflow version` | 离线查看项目锁定的来源和提交 |
+| `devflow doctor` | 离线检查依赖、托管文件、Skill 与 schema |
+| `devflow inspect` | 查看每个阶段的 `mode`、加载顺序 `sources` 和选择原因 `reason` |
+| `devflow check --change add-csv-export --action test` | 检查能否从编码进入测试，不会执行测试 |
+
+使用 `--root` 指定目标工作树根目录，`--json` 输出便于脚本读取的结果。跨仓需求用 `check --change-root` 指向保存规格的主仓。可用动作依次为 `td`、`coding`、`test`、`prepare-release`、`production` 和 `archive`。
+
+## 自定义部署
+
+例如后端与前端各有自己的发布方式，只需分别在两个仓库配置 Deploy。下面用 `extend` 保留默认发布检查，再补充项目步骤。
+
+先创建 `.devflow/skills/deploy/SKILL.md`。
+
+```markdown
+---
+name: project-deploy
+description: 为本项目补充静态资源发布检查。
+---
+
+发布前记录上一版资源清单。发布后检查首页和入口脚本能否加载。
+若脚本返回 404，暂停后续发布，保留检查结果并按授权执行回滚。
+```
+
+在 `.devflow/config.yaml` 中加入以下配置。已有文件时合并对应字段。
 
 ```yaml
 version: 1
 skills:
   deploy:
-    mode: override
+    mode: extend
     path: .devflow/skills/deploy
 ```
 
-显式引用错误会阻止执行。自定义指引保留审批和 TDD 要求。详见 [配置与检查](FLOW.md)。
+运行 `devflow inspect`，确认 `stages.deploy.sources` 先列出默认指引，再列出项目指引。
+
+- `inherit` 或省略该阶段时，优先使用已配置的技术栈 Skill，没有映射时使用默认 Skill。
+- `extend` 在基础指引之后加载项目补充。
+- `override` 只加载项目指引，仍须遵守全局审批和质量要求。
+
+显式配置的目录不存在或 Skill 无效时，检查会停止并指出原因。更多示例见 [配置与恢复说明](FLOW.md)。
+
+## 升级与恢复
+
+**无参 `init` 和 `update` 使用远端默认分支最新提交**，即使最新标签仍指向旧版也会更新。锁文件记录安装结果。日常检查不会主动联网更新。
+
+```sh
+devflow update --dry-run
+devflow update
+devflow doctor
+```
+
+- **精确安装或回退**。将预演输出的完整提交号或兼容标签传给 `devflow update --version <提交号或标签>`。预演和正式执行分别获取快照。只有包含安装模块的版本可用。
+- **补回缺失文件**。执行 `devflow init --locked` 恢复锁定版本的缺失内容。仍需访问对应 Git 来源，不能与 `--version` 同时使用。
+- **切换来源**。用 `--source` 指定可信的 HTTPS、SSH 仓库或本地 Git 目录。成功安装的自定义远端会被记住。本地路径只对本次有效，仅读取已提交的内容。使用 Git 凭据管理，避免把令牌写入地址。
+- **更新外部启动器**。项目升级只更新目标仓库。在保存启动器的框架检出中单独运行 `git pull --ff-only`，然后复核 Python 依赖。
+
+## 常见问题
+
+| 现象 | 处理方法 |
+|---|---|
+| 找不到 `devflow` 或 `yaml` | 检查 `command -v devflow` 和 `python3 -c "import yaml"`。重新激活虚拟环境并设置 PATH |
+| 已有其他 OpenSpec 工作流 | 保留原有默认值，创建变更时显式指定 `--schema devflow` |
+| 更新列出 `conflicts` | 检查同名文件、本地修改和暂存内容。保留备份，把定制移到项目 Skill 后重新预演 |
+| 更新列出 `blockers` | 当前项目有未归档需求。先完成验收与归档，切换前也要核对跨仓需求 |
+| Git 获取失败 | 检查来源、网络、读取权限和提交是否存在。取源失败会保留原安装 |
+| 命令返回 6 | 先确认没有并行写入，再按 [事务恢复步骤](FLOW.md#安装与回退) 核对备份，保留用户编辑 |
+
+框架维护者可在框架仓根目录运行 `python3 -m unittest discover -s tests -v` 和 `openspec validate --all --strict` 验证改动。
