@@ -1,0 +1,123 @@
+{
+  "version": 1,
+  "change": "isolate-parallel-changes",
+  "approvals": [
+    {
+      "action": "td",
+      "date": "2026-12-14",
+      "status": "approved",
+      "reference": "用户回复“可以”，确认 PRD v1（AC-8.1 至 AC-8.6），每个 Change 独立工作区、一次单发一个、前置需求先发后同步基线并重验。",
+      "scope": "263c674915936ea0ec38171adaa27353be130e65d08a29fea3cf49710a4ca7eb"
+    },
+    {
+      "action": "coding",
+      "date": "2026-12-14",
+      "status": "approved",
+      "reference": "可以，开始编码吧",
+      "scope": "15b028dbb07f01dc433afb1a2281d3de7eb5328e4c23f5fa943d35a156ce2bda"
+    },
+    {
+      "action": "prepare-release",
+      "repo": "AiNativeDevFlow",
+      "date": "2026-12-14",
+      "reference": "可以，验收通过，开始发布准备吧",
+      "status": "approved",
+      "scope": "a5741c6e9d2b70bad7e171862f54f9d8efef4bbe60e0745e829dcb2dcbb25463"
+    },
+    {
+      "action": "prepare-release",
+      "scope": "934a522be7f716cc405944ed60a3ca746914af9c2d03b65dca31ed0f38814ce1",
+      "reference": "可以，修订版 5383767 验收通过，授权发布到 GitHub 的 main 分支。",
+      "repo": "AiNativeDevFlow",
+      "status": "approved",
+      "date": "2026-12-14"
+    },
+    {
+      "action": "production",
+      "scope": "b9c4849a37215a52c22646ed72fca874b2e99e4d43447aff7987feea23b1b029",
+      "reference": "可以，修订版 5383767 验收通过，授权发布到 GitHub 的 main 分支。",
+      "repo": "AiNativeDevFlow",
+      "status": "approved",
+      "date": "2026-12-14"
+    }
+  ],
+  "tasks": {
+    "1.1": {
+      "red": "assertion",
+      "green": "pass",
+      "regression": "pass",
+      "evidence": "coding.md 1.1"
+    },
+    "1.2": {
+      "red": "assertion",
+      "green": "pass",
+      "regression": "pass",
+      "evidence": "coding.md 1.2"
+    },
+    "1.3": {
+      "red": "assertion",
+      "green": "pass",
+      "regression": "pass",
+      "evidence": "coding.md 1.3"
+    },
+    "1.4": {
+      "red": "assertion",
+      "green": "pass",
+      "regression": "pass",
+      "evidence": "coding.md 1.4"
+    },
+    "1.5": {
+      "red": "assertion",
+      "green": "pass",
+      "regression": "pass",
+      "evidence": "coding.md 1.5"
+    },
+    "1.6": {
+      "red": "assertion",
+      "green": "pass",
+      "regression": "pass",
+      "evidence": "coding.md 1.6"
+    },
+    "1.7": {
+      "red": "assertion",
+      "green": "pass",
+      "regression": "pass",
+      "evidence": "coding.md 1.7"
+    },
+    "1.8": {
+      "red": "assertion",
+      "green": "pass",
+      "regression": "pass",
+      "evidence": "coding.md 1.8 及发布准备回退与兼容性修复，test-report.md 修订版复验"
+    },
+    "1.9": {
+      "red": "assertion",
+      "green": "pass",
+      "regression": "pass",
+      "evidence": "coding.md 1.9"
+    }
+  },
+  "checks": {
+    "AC-8.1": "pass",
+    "AC-8.2": "pass",
+    "AC-8.3": "pass",
+    "AC-8.4": "pass",
+    "AC-8.5": "pass",
+    "AC-8.6": "pass",
+    "unittest": "pass",
+    "schema": "pass",
+    "syntax": "pass",
+    "performance": "pass",
+    "strict": "pass",
+    "diff-check": "pass",
+    "legacy-upgrade": "pass"
+  },
+  "deliveries": {
+    "AiNativeDevFlow": {
+      "environment": "https://github.com/agoXQ/AiNativeDevFlow.git#refs/heads/main",
+      "artifact": "5383767747bd36908a6f945671ae76b011d378fd",
+      "status": "success",
+      "smoke": "pass"
+    }
+  }
+}
