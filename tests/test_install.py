@@ -293,3 +293,38 @@ class Install(unittest.TestCase):
                             {"first": (b"1", 420), "second": (b"2", 420)}, lambda: None)
         self.assertEqual(exc.exception.code, 5)
         self.assertFalse((self.dest/"first").exists())
+
+    def test_parallel_install(self):
+        self.cli("init")
+        self.assertTrue((self.dest/"scripts/isolation.py").is_file())
+        self.advance()
+        store = self.dest/".git/devflow-isolation"
+        store.mkdir()
+        (store/"a.json").write_text("{}")
+        self.cli("update", code=3)
+
+    def test_legacy_snapshot(self):
+        # The original installer only selected two Python files and managed subtrees.
+        self.cli("init")
+        missing = self.dest / "scripts/isolation.py"
+        missing.unlink()
+        import yaml
+        lock = self.dest / LOCK
+        data = yaml.safe_load(lock.read_text())
+        del data["entries"]["scripts/isolation.py"]
+        lock.write_text(yaml.safe_dump(data))
+        script = self.dest / "scripts/devflow.py"
+        def installed(*args):
+            result = subprocess.run([sys.executable, "-B", script, *args, "--json"],
+                                    cwd=self.dest, env=self.env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            return json.loads(result.stdout)
+        compat = self.dest / ".agents/skills/devflow-coding/scripts/isolation.py"
+        self.assertEqual(compat.read_bytes(), (HOME/"scripts/isolation.py").read_bytes())
+        installed("inspect")
+        installed("doctor")
+        installed("update", "--locked")
+        self.assertFalse(missing.exists())
+        installed("update")
+        self.assertEqual(missing.read_bytes(), (HOME/"scripts/isolation.py").read_bytes())
+        installed("doctor")

@@ -1,12 +1,13 @@
-"""Read-only project skill routing and evidence checks."""
+"""Project skill routing, worktree management and evidence checks."""
 import argparse
 import hashlib
+from functools import lru_cache
 import json
 from pathlib import Path
 import re
 import sys
 
-if __name__ == "__main__" and sys.argv[1:2] and sys.argv[1] not in ("inspect", "check"):
+if __name__ == "__main__" and sys.argv[1:2] and sys.argv[1] not in ("inspect", "check", "workspace", "candidate"):
     sys.dont_write_bytecode = True
     from installer import main as install_main
     sys.exit(install_main())
@@ -15,6 +16,33 @@ try:
     import yaml
 except ImportError:
     sys.exit("Install PyYAML 6.x from requirements.txt")
+
+sys.dont_write_bytecode = True
+
+
+@lru_cache(maxsize=1)
+def isolation_module():
+    # Older launchers only copied the two original scripts and managed skill trees.
+    import importlib.util
+    root = Path(__file__).resolve().parents[1]
+    name = "scripts/isolation.py"
+    legacy = ".agents/skills/devflow-coding/scripts/isolation.py"
+    lock = root / ".devflow/lock.yaml"
+    if lock.is_file():
+        entries = yaml.load(lock.read_bytes(), Loader)["entries"]
+        if not isinstance(entries, dict):
+            raise ValueError("invalid lock entries")
+        if name not in entries:
+            name = legacy
+            file = root / name
+            if (file.resolve() != file or not file.is_file() or
+                    hashlib.sha256(file.read_bytes()).hexdigest() != entries[name]["sha256"]):
+                raise ValueError("restore the managed legacy isolation module")
+    spec = importlib.util.spec_from_file_location("devflow_isolation", root / name)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
 
 STAGES = "prd td coding test deploy".split()
 
@@ -145,9 +173,15 @@ def implementation(root, change):
 
 
 def check(args, root, stages):
+    isolation = isolation_module()
     require(args.action in ACTIONS, "choose a supported action")
     require(re.fullmatch(r"[a-z0-9][a-z0-9-]*", args.change or ""), "check change id")
     change = local((args.change_root or root).resolve(), "openspec/changes/" + args.change)
+    if args.seal:
+        require(args.action == "archive", "seal only after archive checks")
+        checked = isolation.evidence(change)
+    ws = isolation.for_check(args, root, change)
+    repo = ws.repo if ws else root.name
     index = change / "gates.json"
     if not index.exists():
         return dict(allowed=False, missing=["recover gates.json from review.md"])
@@ -180,7 +214,7 @@ def check(args, root, stages):
         scope = digest(args.change, action, *parts)
         scopes[action] = scope
         records = [a for a in approvals if a.get("action") == action and
-                   (action not in ("production", "prepare-release") or a.get("repo") == root.name)]
+                   (action not in ("production", "prepare-release") or a.get("repo") == repo)]
         last = records[-1] if records else {}
         ref = last.get("reference")
         if not (last.get("status") == "approved" and last.get("scope") == scope and
@@ -215,10 +249,13 @@ def check(args, root, stages):
         ids = set(re.findall(r"\bAC-\d+(?:\.\d+)*", "\n".join(specs.values())))
         if not checks or ids - checks.keys() or any(v != "pass" for v in checks.values()):
             missing.append("required checks")
-        version = implementation(root, change)
+        delivery = data.get("deliveries", {}).get(repo, {})
+        if ws:
+            isolation.baseline(ws, args, delivery)
+            isolation.receipts(ws, args.action, delivery)
+        version = isolation.version(ws, delivery) if ws else implementation(root, change)
         accepted = decision("prepare-release", design, version, read("test-report.md"), checks)
     if level >= 4:
-        delivery = data.get("deliveries", {}).get(root.name, {})
         read("release.md")
         if not all(isinstance(delivery.get(k), str) and delivery[k].strip()
                    for k in ("environment", "artifact")):
@@ -226,30 +263,47 @@ def check(args, root, stages):
         plan = [(p, local(root, p).read_text()) for p in stages["deploy"]["sources"]]
         if not (level == 5 and delivery.get("environment") == "documentation"
                 and delivery.get("reason") and delivery.get("status") == "success"):
+            if ws:
+                plan.append(isolation.production(ws, delivery))
             decision("production", accepted, delivery.get("environment"), delivery.get("artifact"), plan)
         if level == 5 and (delivery.get("smoke") != "pass" or delivery.get("status") != "success"):
             missing.append("verified delivery")
-    return dict(allowed=not missing, missing=missing, scopes=scopes)
+    result = dict(allowed=not missing, missing=missing, scopes=scopes)
+    if args.seal and not missing:
+        require(ws is not None, "seal only isolated changes")
+        result["allSealed"] = isolation.seal(ws, checked)
+    return result
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["inspect", "check"])
+    parser.add_argument("command", choices=["inspect", "check", "workspace", "candidate"])
     parser.add_argument("--root", type=Path, default=Path("."))
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--change-root", type=Path)
     parser.add_argument("--change")
     parser.add_argument("--action")
+    try:
+        isolation = isolation_module()
+    except (OSError, TypeError, ValueError, KeyError, yaml.YAMLError):
+        print(json.dumps(dict(error="INVALID_INPUT", hint="check isolation files and lock, use the current launcher to repair")))
+        return 2
+    isolation.arguments(parser)
     args = parser.parse_args()
     try:
         root = args.root.resolve(strict=True)
         stages = inspect(root)
         output = dict(version=1, stages=stages)
-        if args.command == "check":
+        if args.command in ("workspace", "candidate"):
+            output = isolation.execute(args, root)
+        elif args.command == "check":
             output.update(check(args, root, stages))
         print(json.dumps(output, indent=None if args.json else 2))
         return 0 if output.get("allowed", True) else 3
-    except (Invalid, OSError, RuntimeError, ValueError, yaml.YAMLError) as exc:
+    except isolation.Blocked as exc:
+        print(json.dumps(dict(allowed=False, missing=[str(exc)])))
+        return 3
+    except (Invalid, OSError, RuntimeError, ValueError, KeyError, TypeError, IndexError, yaml.YAMLError) as exc:
         hint = str(exc) if isinstance(exc, Invalid) else "check file paths, permissions and syntax"
         print(json.dumps(dict(error="INVALID_INPUT", location=".devflow/config.yaml or change", hint=hint)))
         return 2

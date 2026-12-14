@@ -16,11 +16,13 @@ RULES = "AGENTS.md"
 CONFIG = "openspec/config.yaml"
 BEGIN = b"<!-- devflow:begin -->"
 END = b"<!-- devflow:end -->"
-FIXED = {RULES, "FLOW.md", "scripts/devflow.py", "scripts/installer.py", "review-template.md"}
+ISOLATION = "scripts/isolation.py"
+LEGACY_ISOLATION = ".agents/skills/devflow-coding/scripts/isolation.py"
+FIXED = {ISOLATION, RULES, "FLOW.md", "scripts/devflow.py", "scripts/installer.py", "review-template.md"}
 DEPS = ".devflow/requirements.txt"
 SCHEMA = "openspec/schemas/devflow/"
 PREFIXES = (SCHEMA,) + tuple(".agents/skills/devflow-" + s + "/" for s in "prd td coding test deploy".split())
-REQUIRED = FIXED | {DEPS, SCHEMA+"schema.yaml"} | {p+"SKILL.md" for p in PREFIXES[1:]}
+REQUIRED = (FIXED - {ISOLATION}) | {DEPS, SCHEMA+"schema.yaml"} | {p+"SKILL.md" for p in PREFIXES[1:]}
 
 
 class Problem(Exception):
@@ -86,6 +88,10 @@ def snapshot(location, revision):
                 raise Problem("Invalid managed source file", 4)
             paths.add(name.casefold())
             blobs[name] = run("cat-file", "blob", header.split()[-1])
+        if b"import isolation" in blobs.get("scripts/devflow.py", b"") and ISOLATION not in blobs:
+            raise Problem("Missing isolation module", 4)
+        if LEGACY_ISOLATION in blobs and blobs[LEGACY_ISOLATION] != blobs.get(ISOLATION):
+            raise Problem("Isolation compatibility copy differs from source", 4)
         if REQUIRED - blobs.keys():
             raise Problem("Selected commit lacks required framework files", 4)
         return commit, blobs
@@ -312,9 +318,11 @@ def validate(root, flow):
 
 def active(root):
     folder = root/"openspec/changes"
-    if folder.is_dir():
-        return sorted(p.name for p in folder.iterdir() if p.is_dir() and p.name != "archive")
-    return []
+    store = root/git(root, "rev-parse", "--git-common-dir").decode().strip()/"devflow-isolation"
+    names = {p.name for p in folder.iterdir() if p.is_dir() and p.name != "archive"} if folder.is_dir() else set()
+    if store.is_dir():
+        names.update(p.stem for p in store.iterdir() if p.suffix in (".pending", ".json"))
+    return sorted(names)
 
 
 def execute(args, out):
@@ -362,6 +370,8 @@ def execute(args, out):
         raise Problem("Source equals destination")
     out["source"] = label
     commit, blobs = snapshot(location, old["commit"] if args.locked else args.version)
+    if args.locked and LEGACY_ISOLATION in old["entries"] and ISOLATION not in old["entries"]:
+        blobs.pop(ISOLATION, None)
     out["to"] = commit
     before, changes = plan(root, old, raw, commit, blobs, label, args.locked, flow, out)
     switching = old and old["commit"] != commit

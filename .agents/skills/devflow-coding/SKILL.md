@@ -10,6 +10,8 @@ description: 依据已批准的技术设计用 TDD 实现任务或修复缺陷�
 
 ## 执行
 
+并行开发前按 FLOW.md 核对 isolation.json 和 workspace status。首次从已确认基线创建专属工作区，重新 inspect 后在绑定目录 check，指定规格主仓 --change-root。主仓只维护交接证据。实现提交后核对 candidate inspect 的完整差异，记录来源复核再交接。
+
 1. 从 tasks 选最小未完成行为，记录 AC、测试入口和预期断言。
 2. Red 先运行新增测试。区分行为不满足与依赖、权限、夹具错误。后者先修复环境再重跑。
 3. Green 只实现满足断言的行为。对文件、网络和时钟使用边界适配，规则用真实值对象。
