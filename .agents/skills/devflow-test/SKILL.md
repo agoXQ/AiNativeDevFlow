@@ -8,6 +8,8 @@ description: 对完成实现的变更执行独立验收与回归，生成测试�
 先按 AGENTS.md 核对当前仓库的有效计划。仅在本文件被选中时执行以下步骤。核对 test 准入、交付范围、实现版本和所需环境。
 读取变更的 review.md 及对应的 OpenSpec instructions，检查已有交付物。
 
+恢复已有需求先用 inspect --change <id> --json 核对 effective 与 sources，跨仓传 --change-root。按返回的 guide 和 schema 读取该需求的原版指引与模板。若版本缺失或绑定不明则停止并报告，禁止自行执行 migrate。
+
 ## 执行
 
 并行测试按 FLOW.md 核对 isolation.json 的绑定和候选。将同一已复核提交分别导出到新的测试、构建目录，记录运行编号、命令、依赖锁、实测结果与制品摘要。工作区漂移或来源不明时停止。报告和验收证据写回规格主仓。

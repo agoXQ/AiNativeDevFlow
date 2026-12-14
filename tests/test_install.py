@@ -109,9 +109,13 @@ class Install(unittest.TestCase):
         self.advance()
         active = self.dest/"openspec/changes/demo"
         active.mkdir(parents=True)
-        self.cli("update", "--dry-run", code=3)
-        self.cli("init", code=3)
-        self.cli("update", code=3)
+        before = (self.dest/LOCK).read_bytes()
+        preview = self.cli("update", "--dry-run")
+        self.assertEqual(preview["blockers"], [])
+        self.assertEqual(len(preview["retained"]), 1)
+        self.assertEqual(before, (self.dest/LOCK).read_bytes())
+        self.cli("init")
+        self.assertFalse(self.cli("update")["changes"])
         self.cli("init", "--locked")
         active.rmdir()
         (self.dest/"FLOW.md").write_text("local")
@@ -328,3 +332,392 @@ class Install(unittest.TestCase):
         installed("update")
         self.assertEqual(missing.read_bytes(), (HOME/"scripts/isolation.py").read_bytes())
         installed("doctor")
+
+    def changes(self, count=7, parent=None):
+        folders = []
+        for n in range(count):
+            change = (parent or self.dest)/"openspec/changes"/f"feature-{n}"
+            change.mkdir(parents=True)
+            (change/"tasks.md").write_text("- [x] 1.1 migrated\n- [ ] 1.2 pending")
+            (change/"review.md").write_text("approved original")
+            (change/"gates.json").write_text(json.dumps(dict(version=1, change=change.name,
+                approvals=[dict(action="td", status="revoked", scope="original")])))
+            folders.append(change)
+        return folders
+
+    def test_seven(self):
+        self.cli("init")
+        folders = self.changes()
+        target = self.advance()
+        business = self.dest/"business"
+        business.write_text("staged")
+        self.git(self.dest, "add", "business")
+        business.write_text("edited")
+        (self.dest/"extra").write_text("untracked")
+        index = self.git(self.dest, "write-tree")
+        def protected():
+            return {p:p.read_bytes() for p in [business, self.dest/"extra"] +
+                    [p for folder in folders for p in folder.iterdir()]}
+        before = protected()
+        out = self.cli("update")
+        self.assertEqual(len(out["retained"]), 7)
+        self.assertEqual(self.cli("version")["commit"], target)
+        self.assertEqual(self.git(self.dest, "write-tree"), index)
+        self.assertEqual(protected(), before)
+        self.assertEqual(self.cli("update")["changes"], {})
+
+    def test_material(self):
+        self.cli("init")
+        self.changes()
+        self.advance()
+        self.cli("update")
+        versions = self.dest/".devflow/versions"
+        self.assertTrue(versions.is_dir())
+        self.assertEqual(len(list(versions.iterdir())), 1)
+        guide = next(versions.rglob("FLOW.md"))
+        guide.write_text("broken")
+        self.cli("doctor", code=2)
+        self.cli("inspect", "--change", "feature-0", code=3)
+        self.cli("update", code=3)
+
+    def test_cross_profile(self):
+        self.cli("init")
+        other = self.repo("specs")
+        self.changes(1, other)
+        key = ("--change-root", other, "--change", "feature-0")
+        self.advance()
+        self.cli("update", "--change-root", other)
+        self.env["GIT_ALLOW_PROTOCOL"] = "none"
+        out = self.cli("inspect", *key)
+        self.assertIn(".devflow/versions/", out["stages"]["coding"]["sources"][0])
+        self.assertTrue((self.dest/out["schema"]/"schema.yaml").exists())
+        self.assertEqual(self.cli("version", *key)["effective"]["commit"], self.a)
+        self.cli("version", "--change", "absent", code=2)
+
+    def test_scope_preservation(self):
+        self.cli("init")
+        folder = self.changes(1)[0]
+        (folder/"specs/demo").mkdir(parents=True)
+        for name in ("proposal.md","prd.md","design.md","coding.md","test-report.md",
+                     "release.md","specs/demo/spec.md"):
+            (folder/name).write_text("evidence")
+        def scopes():
+            return self.cli("check","--action","production","--change",folder.name,code=3)["scopes"]
+        before = scopes()
+        self.advance()
+        self.cli("update")
+        self.assertEqual(scopes(), before)
+        rules = self.dest/"AGENTS.md"
+        rules.write_text("custom\n"+rules.read_text())
+        changed = scopes()
+        self.assertNotEqual(before["prepare-release"],changed["prepare-release"])
+        self.assertEqual(before["coding"], changed["coding"])
+        (self.dest/"biz").touch()
+        self.assertNotEqual(changed["production"],scopes()["production"])
+
+    def test_generations(self):
+        self.cli("init")
+        a = self.changes(1)[0]
+        b = self.advance()
+        self.cli("update")
+        (a.parent/"second").mkdir()
+        (self.src/"FLOW.md").write_text("third")
+        self.commit()
+        self.cli("update")
+        self.cli("update","--version",b)
+        for key, commit in ((a.name,self.a),("second",b)):
+            self.assertEqual(self.cli("version","--change",key)["effective"]["commit"], commit)
+        (a.parent/"archive").mkdir()
+        a.rename(a.parent/"archive"/a.name)
+        self.assertEqual(len(self.cli("version")["retained"]), 1)
+
+    def test_pending_and_expiry(self):
+        self.cli("init")
+        self.changes(1)
+        self.advance()
+        store = self.dest/".git/devflow-isolation"
+        store.mkdir()
+        (store/"feature-0.pending").touch()
+        blocked = self.cli("update",code=3)
+        self.assertIn("pending",str(blocked["diagnostics"]))
+        self.assertEqual(self.cli("version")["commit"],self.a)
+
+    def test_migration(self):
+        self.cli("init")
+        a, b = self.changes(2)
+        target = self.advance()
+        self.cli("update")
+        args = ("migrate","--change",a.name)
+        preview = self.cli(*args,"--dry-run")
+        (a/"tasks.md").write_text("changed")
+        self.cli(*args,"--apply",preview["plan"],code=3)
+        plan = self.cli(*args,"--dry-run")["plan"]
+        for _ in range(2):
+            self.cli(*args,"--apply",plan)
+        self.assertEqual(self.cli("version","--change",a.name)["effective"]["commit"],target)
+        self.assertEqual(self.cli("version","--change",b.name)["effective"]["commit"],self.a)
+
+    def test_legacy_seven_scopes(self):
+        # Generate the historical managed file set using the released Git objects.
+        base = "703df66d74f8d2c97de4f261d9c7d116b353e0f3"
+        self.cli("init","--source",HOME,"--version",base)
+        folders = self.changes()
+        for i,f in enumerate(folders):
+            for name in ["proposal.md","prd.md","design.md","coding.md","test-report.md","release.md"][:2+i]:
+                (f/name).write_text(f"evidence {i}")
+        def original():
+            results = []
+            for f in folders:
+                args = [sys.executable, "-B", "scripts/devflow.py", "check", "--change", f.name,
+                        "--action", "production", "--json"]
+                p = subprocess.run(args, cwd=self.dest, text=True, capture_output=True, env=self.env)
+                self.assertEqual(p.returncode, 3, p.stdout+p.stderr)
+                obj = json.loads(p.stdout)
+                results.append((obj["scopes"], obj["missing"]))
+            return results
+        before = original()
+        self.cli("update")
+        self.assertEqual(before, original())
+        self.assertEqual(self.cli("version","--change",folders[1].name)["effective"]["commit"],base)
+        self.cli("update","--version",base,"--source",HOME,code=3)
+
+    def test_migrate_workspace(self):
+        self.cli("init")
+        self.git(self.dest,"add",".")
+        self.git(self.dest,"commit","-qm","baseline")
+        commit = self.git(self.dest,"rev-parse","HEAD")
+        a,b = self.changes(2)
+        self.advance()
+        self.cli("update")
+        opts = ("migrate","--change",a.name,"--base",commit,"--path",self.base/"isolated")
+        (self.dest/"mixed").touch()
+        self.cli(*opts,"--dry-run",code=3)
+        (self.dest/"mixed").unlink()
+        plan = self.cli(*opts,"--dry-run")["plan"]
+        self.assertFalse((self.base/"isolated").exists())
+        self.cli(*opts,"--apply",plan)
+        self.assertTrue((self.base/"isolated/.git").exists())
+        self.assertFalse((b/"isolation.json").exists())
+        key = ("--root",self.base/"isolated","--change-root",self.dest,"--change",a.name)
+        self.assertEqual(self.cli("version",*key)["effective"]["commit"],self.cli("version")["commit"])
+        out = self.cli("inspect",*key)
+        self.assertEqual(out["effective"]["commit"],self.cli("version")["commit"])
+        self.assertEqual(self.git(self.base/"isolated","status","--porcelain"),"")
+
+    def text_cli(self, *args, code=0):
+        p = subprocess.run([sys.executable, "-B", HOME/"scripts/devflow.py", *args],
+                           cwd=self.dest, capture_output=True, env=self.env, text=True)
+        self.assertEqual(p.returncode,code,p.stdout+p.stderr)
+        return p.stdout
+
+    def test_semver(self):
+        self.git(self.src,"tag","-a","v1.2.3","-m","release")
+        self.cli("init")
+        self.assertEqual(self.cli("version").get("release"), "v1.2.3")
+        self.assertEqual(self.cli("version")["version"],2)
+        self.assertIn("v1.2.3",self.text_cli("version"))
+        self.advance()
+        self.assertIsNone(self.cli("update")["toRelease"])
+        self.assertIn("未标版本", self.text_cli("version"))
+        self.assertIn(self.a,self.text_cli("update","--version","v1.2.3","--verbose"))
+        self.git(self.src,"tag","v2.0.0")
+        self.git(self.src,"tag","v2.0.1")
+        self.assertIsNone(self.cli("update")["toRelease"])
+
+    def test_readable(self):
+        self.assertIn("安装", self.text_cli("init"))
+        self.changes()
+        self.advance()
+        self.assertIn("预演", self.text_cli("update","--dry-run"))
+        result = self.text_cli("update")
+        self.assertIn("7 个",result)
+        self.assertNotIn("feature-0",result)
+        self.assertIn("feature-0", self.text_cli("version","--verbose"))
+        self.assertIn("无需更新",self.text_cli("update"))
+        self.assertIn("检查",self.text_cli("doctor"))
+        self.assertIn("指引",self.text_cli("inspect"))
+        (self.dest/"FLOW.md").write_text("mine")
+        blocked = self.text_cli("update",code=3)
+        self.assertIn("FLOW.md",blocked)
+        self.assertIn("未写入",blocked)
+
+    def test_machine_errors(self):
+        for command in ("update","workspace","check","candidate","inspect","migrate"):
+            with self.subTest(command=command):
+                out = self.cli(command, "--bad-option",code=2)
+                self.assertIn("diagnostics",out)
+        self.assertEqual(self.cli("init","--verbose")["status"],"ok")
+        self.assertIn("migrate",self.text_cli("--help"))
+
+    def test_guide_upgrade(self):
+        for name in ("AGENTS.md","README.md","FLOW.md"):
+            self.assertIn("migrate", (HOME/name).read_text(),name)
+
+    def test_inflight_rollback(self):
+        sys.path.insert(0, str(HOME/"scripts"))
+        import installer
+        from unittest.mock import patch
+        self.cli("init")
+        a = self.changes(1)[0]
+        self.advance()
+        old = (self.dest/LOCK).read_bytes()
+        initial = (self.dest/"FLOW.md").read_bytes()
+        original = installer.validate
+        def edit(root, flow):
+            original(root, flow)
+            (a/"tasks.md").write_text("concurrent")
+        args = type("Args", (), dict(root=self.dest, command="update", locked=False, version=None,
+                        dry_run=False, source=str(self.src), change_root=None))
+        result = dict(conflicts=[], diagnostics=[], blockers=[])
+        with patch.object(installer,"validate",edit), self.assertRaises(installer.Problem):
+            installer.execute(args,result)
+        self.assertEqual((a/"tasks.md").read_text(),"concurrent")
+        self.assertEqual((self.dest/LOCK).read_bytes(),old)
+        self.assertEqual((self.dest/"FLOW.md").read_bytes(),initial)
+        self.assertFalse((self.dest/".devflow/versions").exists())
+
+    def test_damaged_lock(self):
+        import yaml
+        self.cli("init")
+        self.changes(1)
+        self.advance()
+        self.cli("update")
+        path = self.dest/LOCK
+        lock = yaml.safe_load(path.read_text())
+        lock["migrations"] = [dict(key="suspicious")]
+        path.write_text(yaml.safe_dump(lock))
+        self.cli("version",code=2)
+
+    def test_unavailable_master(self):
+        self.cli("init")
+        parent = self.repo("external")
+        self.changes(1,parent)
+        self.advance()
+        self.cli("update","--change-root",parent)
+        (self.src/"FLOW.md").write_text("newest")
+        self.commit()
+        self.cli("update",code=3)
+        self.cli("update","--change-root",parent)
+
+    def test_legacy_approved(self):
+        base = "703df66d74f8d2c97de4f261d9c7d116b353e0f3"
+        self.cli("init","--source",HOME,"--version",base)
+        (self.dest/".devflow/config.yaml").write_text(
+            "version: 1\nskills: {deploy: {mode: override, path: .devflow/custom}}")
+        (self.dest/".devflow/custom").mkdir()
+        custom = self.dest/".devflow/custom/SKILL.md"
+        custom.write_text("---\nname: local\ndescription: custom\n---\nproject")
+        a = self.changes(7)[0]
+        (a/"specs/demo").mkdir(parents=True)
+        for name in ["proposal.md","prd.md","design.md","coding.md","test-report.md",
+                     "release.md","specs/demo/spec.md"]:
+            (a/name).write_text("example")
+        (a/"tasks.md").write_text("- [x] 1.1 approved")
+        gates = dict(version=1,change=a.name,approvals=[],checks={"AC-1":"pass"},
+                     tasks={"1.1":dict(red="assertion",green="pass",regression="pass",evidence="test")},
+                     deliveries={"backend":dict(environment="fixture",artifact="v1")})
+        def check(code):
+            p = subprocess.run([sys.executable, "-B", "scripts/devflow.py","check","--action","production",
+                                "--change",a.name,"--json"], cwd=self.dest,env=self.env,capture_output=True,text=True)
+            self.assertEqual(p.returncode,code,p.stderr+p.stdout)
+            return json.loads(p.stdout)
+        record = a/"gates.json"
+        record.write_text(json.dumps(gates))
+        for action,scope in check(3)["scopes"].items():
+            gates["approvals"].append(dict(action=action,scope=scope,reference="approved original",
+                                            date="2026-12-14",repo="backend",status="approved"))
+        record.write_text(json.dumps(gates))
+        before = check(0)
+        self.cli("update")
+        self.assertEqual(before["scopes"], check(0)["scopes"])
+        self.assertEqual(record.read_text(), json.dumps(gates))
+        gates["deliveries"]["backend"]["artifact"]="v2"
+        record.write_text(json.dumps(gates))
+        self.assertEqual(check(3)["missing"], ["production"])
+        custom.write_text(custom.read_text()+" new plan")
+        self.assertIn("prepare-release",check(3)["missing"])
+
+    def test_bound_worktree(self):
+        self.cli("init")
+        self.git(self.dest,"add",".")
+        self.git(self.dest,"commit","-qm","base")
+        base = self.git(self.dest,"rev-parse","HEAD")
+        a = self.changes(1)[0]
+        path = self.base/"work"
+        self.cli("workspace","--action","start","--change",a.name,"--base",base,"--path",path)
+        self.advance()
+        initial = (path/LOCK).read_bytes()
+        self.cli("update")
+        self.assertEqual(initial,(path/LOCK).read_bytes())
+        self.assertEqual(self.cli("workspace","--action","status","--change",a.name)["path"],str(path))
+        self.cli("update","--root",path,"--change-root",self.dest,code=3)
+        self.assertEqual(initial,(path/LOCK).read_bytes())
+
+    def test_error_summary(self):
+        self.cli("init")
+        self.changes(1)
+        self.advance()
+        (self.dest/"FLOW.md").write_text("mine")
+        out = self.cli("update",code=3)
+        self.assertIn("FLOW.md",out["conflicts"])
+        self.assertIn("本地修改",self.text_cli("update",code=3))
+
+    def test_locked_profile_repair(self):
+        self.cli("init")
+        self.changes(2)
+        self.advance()
+        self.cli("update")
+        guide = next((self.dest/".devflow/versions").rglob("FLOW.md"))
+        expected = guide.read_bytes()
+        lock = (self.dest/LOCK).read_bytes()
+        guide.unlink()
+        self.cli("update","--locked","--dry-run")
+        self.assertFalse(guide.exists())
+        self.cli("update","--locked")
+        self.assertEqual(guide.read_bytes(),expected)
+        self.assertEqual(lock,(self.dest/LOCK).read_bytes())
+        guide.write_text("editing")
+        self.cli("update","--locked",code=3)
+        self.assertEqual(guide.read_text(),"editing")
+
+    def test_archive_then_downgrade(self):
+        self.cli("init")
+        a = self.changes(1)[0]
+        self.advance()
+        self.cli("update")
+        (a.parent/"archive").mkdir()
+        a.rename(a.parent/"archive"/("2026-12-14-"+a.name))
+        self.cli("update","--source",HOME,"--version","703df66d74f8d2c97de4f261d9c7d116b353e0f3")
+        self.cli("doctor")
+
+    def test_help_and_json(self):
+        for cmd in ("init","version","doctor","migrate","check","candidate"):
+            result = self.cli(cmd,"--help")
+            self.assertIn("help",result)
+        self.cli("init")
+        info = self.cli("version", "--verbose")
+        self.assertNotEqual(info["launcher"], "installer.py")
+        self.assertIn("recovery",self.cli("update"))
+
+    def test_compatible_revision(self):
+        self.cli("init")
+        self.changes(1)
+        script = self.src/"scripts/devflow.py"
+        script.write_text(script.read_text()+"\n# next patch release\n")
+        self.commit()
+        self.cli("update")
+        self.assertEqual(self.cli("version","--change","feature-0")["effective"]["commit"],self.a)
+        script.write_text("# unsupported checker")
+        self.commit()
+        self.cli("update",code=3)
+
+    def test_compact_paths(self):
+        self.cli("init")
+        self.changes(1)
+        self.advance()
+        self.cli("update")
+        key = ("--change","feature-0")
+        import re
+        self.assertIsNone(re.search("[a-f0-9]{40}",self.text_cli("inspect",*key)))
+        self.assertIn(".devflow/versions/",self.text_cli("inspect",*key,"--verbose"))
+        self.assertNotIn("None",self.text_cli("version",*key,"--verbose"))

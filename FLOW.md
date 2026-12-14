@@ -57,11 +57,21 @@ skills:
 
 在业务仓根运行 devflow init 或 devflow update。无参操作从远端 HEAD 读取一次快照。--source 可传 HTTPS、SSH 或本地 Git 目录。成功后记住自定义远端，本地目录只用于本次，未提交文件不会被安装。使用 Git 自身的凭据管理，地址中不要嵌入令牌。只接入可信来源，安装后的指引和代码会影响后续开发。
 
-- 预演用 --dry-run，仍需访问来源。需要复现预演时用 --version 指定输出的完整提交号。遇到活动需求可查看计划，切换被阻止时先完成归档。跨仓需另查规格主仓。
+- 预演用 --dry-run，仍需访问来源。需要复现预演时用 --version 指定输出的完整提交号。活动需求按原版保留，跨仓传 --change-root 指向规格主仓。
 - 回退用 devflow update --version 加兼容的旧提交。--locked 按 .devflow/lock.yaml 恢复缺失的受管内容，仍需能访问对应提交。用户修改保留并报告冲突。不要手改锁。
 - 首次接管已有手工副本时，先比较冲突清单，将专属内容迁移至 .devflow/skills，备份并移开同名手工文件后再次预演。项目规则写在 AGENTS.md 的 devflow 注释区段之外。已有其他 schema 时用 openspec new change <id> --schema devflow。
 - 安装后将托管文件和锁随项目一起评审。业务依赖文件不变，框架依赖副本在 .devflow/requirements.txt。version 与 doctor 只查看本地状态。doctor 不替代 openspec schema validate devflow。
-- 返回码 2 表示参数、依赖或文件无效，3 表示冲突或活动变更，4 表示取源失败，5 表示已恢复，6 表示事务需要人工核对。遇到 6 时先排除另一个进程正在写入的可能。用 git rev-parse --git-path devflow-active 定位恢复目录，备份整个目录，对照 before.json 的目标路径、编号文件和原权限逐项比较。null 代表原本不存在。保留并发编辑，人工合并后移走恢复目录，再运行 doctor 和预演。
+- 返回码 2 表示参数、依赖或文件无效，3 表示冲突、无法安全保留或证据不足，4 表示取源失败，5 表示已恢复，6 表示事务需要人工核对。遇到 6 时先排除另一个进程正在写入的可能。用 git rev-parse --git-path devflow-active 定位恢复目录，备份整个目录，对照 before.json 的目标路径、编号文件和原权限逐项比较。null 代表原本不存在。保留并发编辑，人工合并后移走恢复目录，再运行 doctor 和预演。
+
+## 在途升级与迁移
+
+先确认独立框架检出的启动器已更新，`devflow --help` 应有 migrate。旧启动器执行的是本地的旧逻辑，即使能下载新版本也可能拒绝更新。切换前检查本地受管文件、可用原锁及跨仓关联，使用 devflow update --dry-run --verbose 查看计划。预演不修改当前项目。普通 update、重复 init 与指定版本切换走同一保护流程。保持项目源码、Git 暂存区和变更目录原状。
+
+- 受支持的旧安装包括 703df66 的共享目录流程、5383767 和 f7074ff 的工作区流程。保留原版规则清单和必要指引，不运行历史脚本。当前项目的自定义指引和业务内容仍要按实际状态复核。版本材料损坏时先从对应项目的可信备份恢复 .devflow/versions 与匹配的锁，禁止改写摘要。安装器无法安全保留旧任务时返回非零。
+- 在目标仓运行 `devflow version --change <id> --verbose` 和 `devflow inspect --change <id> --json`。跨仓的 update、inspect、version、migrate、check 均传 --change-root。每个目标分别确认有效版本。不要在已绑定的兄弟工作树中批量替换框架。遇到 shared-v1 的未绑定旧需求按保留指引继续，不强制迁入工作树。
+- 读取 inspect 返回的 guide、reviewTemplate、schema 和阶段 sources。若 schema 位于 .devflow/versions 下，对仅支持固定目录的 OpenSpec，在临时目录复制规格主仓的 openspec/config.yaml、正式规格、当前变更及保留的 schema 到 openspec/schemas/devflow。按原模板执行 instructions、严格校验或预演归档。重新核对主仓无并发修改、逐仓归档检查通过后，才按授权同步对应产物与归档结果。不得覆盖全局 schema 或直接执行快照中的代码。
+- 迁移仅处理一个需求。执行 `devflow migrate --change <id> --dry-run`。需创建工作区时同时加 --base <已复核的完整 HEAD> --path <新的仓外绝对路径>。先核实旧任务修改归属和提交，目录混杂时停止。核实计划后保留其他参数，把 --dry-run 换为 --apply <计划摘要>。过期计划必须重新预演。新工作树须核对实际安装内容与目标版本一致后再开发。迁移不会批准已变化的验收或生产范围。
+- 默认使用中文摘要，--verbose 提供完整提交、文件及审批范围。自动化加 --json，JSON 里的 version 为格式号，release 为可空的发布名，commit 为准确的提交，effective 对应具体需求。未标版本使用短号辨认。正式发布后核实唯一 vX.Y.Z 标签精确指向发布提交，默认分支有新提交时无参更新仍选择 HEAD，不能用最近标签冒充当前版本。标签需按实际发布授权另行创建。
 
 ## 同仓并行开发
 

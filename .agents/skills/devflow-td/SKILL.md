@@ -8,6 +8,8 @@ description: 为已批准的 PRD 设计 DDD 领域模型、接口和测试计划
 先按 AGENTS.md 核对当前仓库的有效计划。仅在本文件被选中时执行以下步骤。核对 TD 准入结果、已确认 PRD 和已有架构。
 读取变更的 review.md 及对应的 OpenSpec instructions，检查已有交付物。
 
+恢复已有需求先用 inspect --change <id> --json 核对 effective 与 sources，跨仓传 --change-root。按返回的 guide 和 schema 读取该需求的原版指引与模板。若版本缺失或绑定不明则停止并报告，禁止自行执行 migrate。
+
 ## 执行
 
 1. 用领域词表和实例找出规则的所有者。标明限界上下文、上游数据和下游承诺。

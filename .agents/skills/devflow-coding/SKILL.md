@@ -8,6 +8,8 @@ description: 依据已批准的技术设计用 TDD 实现任务或修复缺陷�
 先按 AGENTS.md 核对当前仓库的有效计划。仅在本文件被选中时执行以下步骤。先通过 coding 检查，确认工作区改动与基线，保留用户未提交的工作。
 读取变更的 review.md 及对应的 OpenSpec instructions，检查已有交付物。
 
+恢复已有需求先用 inspect --change <id> --json 核对 effective 与 sources，跨仓传 --change-root。按返回的 guide 和 schema 读取该需求的原版指引与模板。若版本缺失或绑定不明则停止并报告，禁止自行执行 migrate。
+
 ## 执行
 
 并行开发前按 FLOW.md 核对 isolation.json 和 workspace status。首次从已确认基线创建专属工作区，重新 inspect 后在绑定目录 check，指定规格主仓 --change-root。主仓只维护交接证据。实现提交后核对 candidate inspect 的完整差异，记录来源复核再交接。

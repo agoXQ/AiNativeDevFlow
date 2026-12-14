@@ -8,6 +8,8 @@ description: 为已验收的版本准备发布、执行授权部署并验证归�
 先按 AGENTS.md 核对当前仓库的有效计划。仅在本文件被选中时执行以下步骤。核对 prepare-release、目标仓库和用户验收依据。只读取已选计划，禁止推测环境。
 读取变更的 review.md 及对应的 OpenSpec instructions，检查已有交付物。
 
+恢复已有需求先用 inspect --change <id> --json 核对 effective 与 sources，跨仓传 --change-root。按返回的 guide 和 schema 读取该需求的原版指引与模板。若版本缺失或绑定不明则停止并报告，禁止自行执行 migrate。
+
 ## 执行
 
 并行发布按 FLOW.md 核对 isolation.json、制品实物和实际基线。准备及执行均传 --observed-base，执行端须保证互斥或条件更新。回执按尝试追加，失败先核实恢复结果。完成全部交接记录后逐仓 archive --seal，确认 allSealed 后在规格主仓归档，逐仓 workspace release。保留工作区和分支。

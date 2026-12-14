@@ -149,7 +149,9 @@ devflow check --change add-csv-export --action td --json
 | `devflow init` | 首次安装。重复运行也会检查最新版本 |
 | `devflow update --dry-run` | 预览已接入项目的升级或回退 |
 | `devflow update` | 应用最新版本，未接入时会提示先初始化 |
-| `devflow version` | 离线查看项目锁定的来源和提交 |
+| `devflow version` | 离线查看默认版本。加 --verbose 显示来源与完整提交 |
+| `devflow version --change <id>` | 对比项目默认版本与需求实际版本 |
+| `devflow migrate --change <id> --dry-run` | 只预演指定需求的迁移，显示需复核的阶段 |
 | `devflow doctor` | 离线检查依赖、托管文件、Skill 与 schema |
 | `devflow inspect` | 查看每个阶段的 `mode`、加载顺序 `sources` 和选择原因 `reason` |
 | `devflow check --change add-csv-export --action test` | 检查能否从编码进入测试，不会执行测试 |
@@ -192,15 +194,22 @@ skills:
 
 ## 升级与恢复
 
+**项目有未完成需求时也可以升级。** 首次使用前用 `command -v devflow` 确认启动器路径。先在独立的框架检出中更新启动器，然后回到业务仓根目录。若帮助没有 migrate，当前启动器仍可能把所有活动需求当作阻塞项。不要为了升级移动变更目录。
+
+默认输出中文摘要。用 `--verbose` 展开明细。解析旧版默认 JSON 的脚本应改用显式 `--json`，例如 `devflow update --dry-run --json`。正式发布版本取自指向同一提交的唯一 vX.Y.Z 标签。离线查询只读锁定信息，未标版本会附短提交号。锁格式号与产品版本分别记录。
+
 **无参 `init` 和 `update` 使用远端默认分支最新提交**，即使最新标签仍指向旧版也会更新。锁文件记录安装结果。日常检查不会主动联网更新。
 
 ```sh
-devflow update --dry-run
+devflow update --dry-run --verbose
 devflow update
 devflow doctor
+devflow version
 ```
 
-- **精确安装或回退**。将预演输出的完整提交号或兼容标签传给 `devflow update --version <提交号或标签>`。预演和正式执行分别获取快照。只有包含安装模块的版本可用。
+已有需求保留原指引、检查方式、进度和审批记录，新需求使用项目默认版本。跨仓升级和恢复都需指定 `--change-root <规格主仓>`。将 .devflow/versions 与锁文件一起评审和备份。按需执行 `devflow migrate --change <id> --dry-run`，检查计划后用返回的摘要替换预演参数，详见 [单需求迁移](FLOW.md#在途升级与迁移)。
+
+- **精确安装或回退**。将 --verbose 预演输出的完整提交号或兼容标签传给 `devflow update --version <提交号或标签>`。预演和正式执行分别获取快照。只有包含安装模块的版本可用。
 - **补回缺失文件**。执行 `devflow init --locked` 恢复锁定版本的缺失内容。仍需访问对应 Git 来源，不能与 `--version` 同时使用。
 - **切换来源**。用 `--source` 指定可信的 HTTPS、SSH 仓库或本地 Git 目录。成功安装的自定义远端会被记住。本地路径只对本次有效，仅读取已提交的内容。使用 Git 凭据管理，避免把令牌写入地址。
 - **更新外部启动器**。项目升级只更新目标仓库。在保存启动器的框架检出中单独运行 `git pull --ff-only`，然后复核 Python 依赖。
@@ -212,7 +221,7 @@ devflow doctor
 | 找不到 `devflow` 或 `yaml` | 检查 `command -v devflow` 和 `python3 -c "import yaml"`。重新激活虚拟环境并设置 PATH |
 | 已有其他 OpenSpec 工作流 | 保留原有默认值，创建变更时显式指定 `--schema devflow` |
 | 更新列出 `conflicts` | 检查同名文件、本地修改和暂存内容。保留备份，把定制移到项目 Skill 后重新预演 |
-| 更新列出 `blockers` | 当前项目有未归档需求。先完成验收与归档，切换前也要核对跨仓需求 |
+| 更新列出 `blockers` | 核对提示的冲突、未完成事务或缺失的版本材料。旧启动器先更新，普通保留项见 retained |
 | Git 获取失败 | 检查来源、网络、读取权限和提交是否存在。取源失败会保留原安装 |
 | 命令返回 6 | 先确认没有并行写入，再按 [事务恢复步骤](FLOW.md#安装与回退) 核对备份，保留用户编辑 |
 

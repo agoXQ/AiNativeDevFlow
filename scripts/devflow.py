@@ -1,5 +1,4 @@
 """Project skill routing, worktree management and evidence checks."""
-import argparse
 import hashlib
 from functools import lru_cache
 import json
@@ -15,9 +14,17 @@ if __name__ == "__main__" and sys.argv[1:2] and sys.argv[1] not in ("inspect", "
 try:
     import yaml
 except ImportError:
-    sys.exit("Install PyYAML 6.x from requirements.txt")
+    if "--json" in sys.argv:
+        print(json.dumps({"status":"error","diagnostics":["Install PyYAML 6.x"]}))
+        sys.exit(2)
+    print("请安装 PyYAML 6.x")
+    sys.exit(2)
 
 sys.dont_write_bytecode = True
+if __package__:
+    from . import installer
+else:
+    import installer
 
 
 @lru_cache(maxsize=1)
@@ -44,6 +51,8 @@ def isolation_module():
     return module
 
 
+# Bump this marker if retained scope calculation or manifest semantics change.
+RETAINED_PROTOCOL = "retained-v1"
 STAGES = "prd td coding test deploy".split()
 
 
@@ -153,23 +162,33 @@ def digest(*parts):
     return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
 
 
-def implementation(root, change):
+def file_records(root, change, check_types=True):
     import subprocess
     proc = subprocess.run(["git", "-C", root, "ls-files", "-z", "--cached", "--others",
                            "--exclude-standard"], capture_output=True, check=False)
     require(proc.returncode == 0, "use a Git working tree")
-    records = []
+    records = {}
     for name in sorted(filter(None, proc.stdout.decode().split("\0"))):
         file = root / name
         if change in file.parents or not file.exists():
             continue
-        require(not file.is_symlink() and file.is_file(), "review symlinks and submodules manually")
+        if file.is_symlink() or not file.is_file():
+            require(not check_types, "review symlinks and submodules manually")
+            records[name] = (0, "unsupported")
+            continue
         with file.open("rb") as stream:
             h = hashlib.sha256()
             for chunk in iter(lambda: stream.read(65536), b""):
                 h.update(chunk)
-        records.append((name, file.stat().st_mode & 0o111, h.hexdigest()))
-    return digest(str(root), records)
+        records[name] = (file.stat().st_mode & 0o111, h.hexdigest())
+    return records
+
+
+def implementation(root, change, view=None):
+    records = file_records(root, change)
+    if view:
+        installer.project_records(root, view, records)
+    return digest(str(root), [(name, *records[name]) for name in sorted(records)])
 
 
 def check(args, root, stages):
@@ -180,7 +199,11 @@ def check(args, root, stages):
     if args.seal:
         require(args.action == "archive", "seal only after archive checks")
         checked = isolation.evidence(change)
-    ws = isolation.for_check(args, root, change)
+    view = getattr(args, "view", None)
+    shared = getattr(args, "shared", False)
+    if shared and (change/"isolation.json").exists():
+        raise isolation.Blocked("Verify change migration and workspace binding")
+    ws = None if shared else isolation.for_check(args, root, change)
     repo = ws.repo if ws else root.name
     index = change / "gates.json"
     if not index.exists():
@@ -253,14 +276,19 @@ def check(args, root, stages):
         if ws:
             isolation.baseline(ws, args, delivery)
             isolation.receipts(ws, args.action, delivery)
-        version = isolation.version(ws, delivery) if ws else implementation(root, change)
+        version = isolation.version(ws, delivery) if ws else implementation(root, change, view)
         accepted = decision("prepare-release", design, version, read("test-report.md"), checks)
     if level >= 4:
         read("release.md")
         if not all(isinstance(delivery.get(k), str) and delivery[k].strip()
                    for k in ("environment", "artifact")):
             missing.append("delivery target")
-        plan = [(p, local(root, p).read_text()) for p in stages["deploy"]["sources"]]
+        prefix = view["prefix"] if view else ""
+        plan = []
+        for path in stages["deploy"]["sources"]:
+            origin = args.home if Path(path).is_absolute() else root
+            name = str(Path(path).relative_to(origin)) if Path(path).is_absolute() else path
+            plan.append((name.removeprefix(prefix), local(origin, name).read_text()))
         if not (level == 5 and delivery.get("environment") == "documentation"
                 and delivery.get("reason") and delivery.get("status") == "success"):
             if ws:
@@ -275,38 +303,83 @@ def check(args, root, stages):
     return result
 
 
+def routed(root, args, lock):
+    args.view = None
+    args.shared = False
+    master = (args.change_root or root).resolve(strict=True)
+    home, lock = installer.linked_profile(root, master, args.change, lock, sys.modules[__name__])
+    stages = inspect(root)
+    result = dict(version=1, stages=stages)
+    args.home = home
+    if home != root:
+        result["effectiveRoot"] = str(home)
+    if not lock:
+        return result
+    if args.change and args.action != "release":
+        args.view = installer.resolve(home, master, args.change, lock)
+    prefix = args.view["prefix"] if args.view else ""
+    if prefix or home != root:
+        for stage, plan in stages.items():
+            original = ".agents/skills/devflow-"+stage+"/SKILL.md"
+            if plan["sources"][0] == original:
+                plan["sources"][0] = skill(home, prefix+original.removesuffix("/SKILL.md"))
+                if home != root:
+                    plan["sources"][0] = str(home/plan["sources"][0])
+    effective = args.view["pin"] if args.view else installer.identity(lock)
+    args.shared = effective["profile"] == installer.SHARED
+    result.update(commit=lock["commit"], release=lock.get("release"),
+                  effective=effective,
+                  schema=prefix+"openspec/schemas/devflow", guide=prefix+"FLOW.md",
+                  reviewTemplate=prefix+"review-template.md")
+    return result
+
+
 def main():
-    parser = argparse.ArgumentParser()
+    parser = installer.Parser(prog="devflow")
     parser.add_argument("command", choices=["inspect", "check", "workspace", "candidate"])
     parser.add_argument("--root", type=Path, default=Path("."))
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--change-root", type=Path)
     parser.add_argument("--change")
     parser.add_argument("--action")
     try:
         isolation = isolation_module()
     except (OSError, TypeError, ValueError, KeyError, yaml.YAMLError):
-        print(json.dumps(dict(error="INVALID_INPUT", hint="check isolation files and lock, use the current launcher to repair")))
+        if "--json" in sys.argv:
+            print(json.dumps(dict(error="INVALID_INPUT", hint="check isolation files and lock, use the current launcher to repair")))
+        else:
+            print("隔离模块或锁文件异常，请使用独立启动器修复。")
         return 2
     isolation.arguments(parser)
     args = parser.parse_args()
     try:
         root = args.root.resolve(strict=True)
-        stages = inspect(root)
-        output = dict(version=1, stages=stages)
+        raw = installer.read(root, installer.LOCK)
+        if raw and (root/".git").exists():
+            journal = root/installer.git(root, "rev-parse", "--git-path", "devflow-active").decode().strip()
+            if journal.exists():
+                raise installer.Problem("Inspect unfinished devflow-active transaction", 6)
+        lock = installer.load_lock(raw, sys.modules[__name__])
+        output = routed(root, args, lock)
+        stages = output["stages"]
         if args.command in ("workspace", "candidate"):
-            output = isolation.execute(args, root)
+            if args.shared:
+                raise isolation.Blocked("旧共享目录需求请先用 devflow migrate 预演迁移。")
+            result = isolation.execute(args, root)
+            if lock:
+                result["effective"] = output["effective"]
+            output = result
         elif args.command == "check":
             output.update(check(args, root, stages))
-        print(json.dumps(output, indent=None if args.json else 2))
-        return 0 if output.get("allowed", True) else 3
+        return installer.emit(args, output, 0 if output.get("allowed", True) else 3)
+    except installer.Problem as exc:
+        return installer.emit(args, dict(allowed=False, missing=[str(exc)]), exc.code)
     except isolation.Blocked as exc:
-        print(json.dumps(dict(allowed=False, missing=[str(exc)])))
-        return 3
+        return installer.emit(args, dict(allowed=False, missing=[str(exc)]), 3)
     except (Invalid, OSError, RuntimeError, ValueError, KeyError, TypeError, IndexError, yaml.YAMLError) as exc:
         hint = str(exc) if isinstance(exc, Invalid) else "check file paths, permissions and syntax"
-        print(json.dumps(dict(error="INVALID_INPUT", location=".devflow/config.yaml or change", hint=hint)))
-        return 2
+        return installer.emit(args, dict(error="INVALID_INPUT", location=".devflow/config.yaml or change", hint=hint), 2)
 
 
 if __name__ == "__main__":
