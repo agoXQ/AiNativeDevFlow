@@ -1,0 +1,88 @@
+{
+  "version": 1,
+  "change": "deepen-prd-td-guidance",
+  "approvals": [
+    {
+      "action": "td",
+      "date": "2026-12-16",
+      "status": "approved",
+      "reference": "用户对含明确目标的完整需求 AC-10.1 至 AC-10.6 回复“可以。”",
+      "scope": "374edd6587eb358c78b8d096ec8c4a5c804c252d794cb5856cd571cfc7092daa"
+    },
+    {
+      "action": "coding",
+      "date": "2026-12-16",
+      "reference": "用户对设计与六项任务回复“可以，开始实施。”",
+      "status": "approved",
+      "scope": "2f4d04baa38060d124d16a67bd3f26d7ce719f5414d797ea33ece8ddae9049a8"
+    },
+    {
+      "action": "prepare-release",
+      "repo": "AiNativeDevFlow",
+      "date": "2026-12-16",
+      "reference": "用户在新版 TD 九章结构、填写样稿及 73 项回归结果展示后回复“可以”",
+      "status": "approved",
+      "scope": "58205859ee0a33392651ea92b1e15a95873c2370655f507014681d982422dd68"
+    }
+  ],
+  "tasks": {
+    "1.1": {
+      "red": "scenario",
+      "green": "pass",
+      "regression": "pass",
+      "evidence": "coding.md 原版场景走查与最小修改及回归 1.1"
+    },
+    "1.2": {
+      "red": "scenario",
+      "green": "pass",
+      "regression": "pass",
+      "evidence": "coding.md 原版场景走查与最小修改及回归 1.2"
+    },
+    "1.3": {
+      "red": "scenario",
+      "green": "pass",
+      "regression": "pass",
+      "evidence": "coding.md 原版场景走查与最小修改及回归 1.3"
+    },
+    "2.1": {
+      "red": "scenario",
+      "green": "pass",
+      "regression": "pass",
+      "evidence": "coding.md 原版场景走查与最小修改及回归 2.1"
+    },
+    "2.2": {
+      "red": "scenario",
+      "green": "pass",
+      "regression": "pass",
+      "evidence": "coding.md 原版场景走查与最小修改及回归 2.2"
+    },
+    "2.3": {
+      "red": "scenario",
+      "green": "pass",
+      "regression": "pass",
+      "evidence": "coding.md 原版场景走查与最小修改及回归 2.3"
+    }
+  },
+  "checks": {
+    "AC-10.1": "pass",
+    "AC-10.2": "pass",
+    "AC-10.3": "pass",
+    "AC-10.4": "pass",
+    "AC-10.5": "pass",
+    "AC-10.6": "pass",
+    "schema": "pass",
+    "instructions": "pass",
+    "regression": "pass",
+    "preview": "pass",
+    "td-structure": "pass"
+  },
+  "deliveries": {
+    "AiNativeDevFlow": {
+      "environment": "documentation",
+      "artifact": "b0ea3f50b9f30ea48b852d5068d975dcf01f06cc659be6a40a8e56a911a87c6f",
+      "reason": "本地技能、指南及模板文档，无生产部署",
+      "status": "success",
+      "smoke": "pass"
+    }
+  }
+}
