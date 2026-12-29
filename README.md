@@ -33,7 +33,7 @@ export PATH="$PWD/bin:$PATH"
 devflow --help
 ```
 
-帮助中应能看到 `init`、`update`、`version`、`doctor`、`inspect` 和 `check`。保留这份框架检出，`devflow` 从这里启动。
+帮助中应能看到 `init`、`update`、`version`、`doctor`、`inspect`、`check` 和 `release`。保留这份框架检出，`devflow` 从这里启动。
 
 上面的环境设置只在当前终端生效。打开新终端时，用框架的实际路径替换下面的示例路径。启动器使用 PATH 中的 `python3`，该解释器需要能导入 PyYAML 6.x。
 
@@ -142,6 +142,18 @@ devflow check --change add-csv-export --action td --json
 
 `review.md` 保存用户决定及交接说明，`gates.json` 索引对应版本和证据。`check` 只检查记录，不验证审批人的身份，也不会执行部署。详细规则见 [AGENTS.md](AGENTS.md) 和 [FLOW.md](FLOW.md)。
 
+### 多个需求先后上线
+
+用 `devflow inspect --change <id> --json` 核对各需求实际使用的流程。`retained-v2` 按同一仓库、发布分支及目标的实际变化交付。单项也适用。已有 `shared-v1`、`worktree-v1`、`retained-v1` 需求沿用原版规则。旧版待发项须先按原流程完成，或明确选择迁移并重新验证。
+
+| 情况 | Codex 如何处理 |
+|---|---|
+| B 抢先上线，A 仍在开发 | 在最新主干上试合 A，保留 B，验证双方行为。正常前进和能验证的冲突不单独询问换基线。无法兼容时列出影响和选择 |
+| A 已合入待发布，B 也准备好，C 仍在开发 | 从实际生产版本核对差异。若 A 仍有效，整版清单列出 A、B，排除 C。一次整版验收、一次生产授权，部署一次，分别保留回执 |
+| A 已合入，暂时没有新需求 | 直接续发当前主干。已证实交付的版本显示原回执，无须重复发布 |
+
+项目需能核实远端主干、实测生产版本与修订号，提供受保护的合入、生产条件更新或互斥，以及可查询的执行记录。合入即触发上线的项目须在合入前取得生产授权。详见 [整版交付](FLOW.md#整版交付)。
+
 ## 命令速查
 
 | 命令 | 使用场景 |
@@ -155,6 +167,7 @@ devflow check --change add-csv-export --action td --json
 | `devflow doctor` | 离线检查依赖、托管文件、Skill 与 schema |
 | `devflow inspect` | 查看每个阶段的 `mode`、加载顺序 `sources` 和选择原因 `reason` |
 | `devflow check --change add-csv-export --action test` | 检查能否从编码进入测试，不会执行测试 |
+| `devflow release --change <id> --action status --input <文件>` | 用项目实测输入查询目标和待发布状态，不部署 |
 
 使用 `--root` 指定目标工作树根目录，`--json` 输出便于脚本读取的结果。跨仓需求用 `check --change-root` 指向保存规格的主仓。可用动作依次为 `td`、`coding`、`test`、`prepare-release`、`production` 和 `archive`。
 

@@ -19,11 +19,12 @@ BEGIN = b"<!-- devflow:begin -->"
 END = b"<!-- devflow:end -->"
 ISOLATION = "scripts/isolation.py"
 LEGACY_ISOLATION = ".agents/skills/devflow-coding/scripts/isolation.py"
-FIXED = {ISOLATION, RULES, "FLOW.md", "scripts/devflow.py", "scripts/installer.py", "review-template.md"}
+RELEASE_MODULES = {"scripts/release.py", "scripts/release_ledger.py"}
+FIXED = RELEASE_MODULES | {ISOLATION, RULES, "FLOW.md", "scripts/devflow.py", "scripts/installer.py", "review-template.md"}
 DEPS = ".devflow/requirements.txt"
 SCHEMA = "openspec/schemas/devflow/"
 PREFIXES = (SCHEMA,) + tuple(".agents/skills/devflow-" + s + "/" for s in "prd td coding test deploy".split())
-REQUIRED = (FIXED - {ISOLATION}) | {DEPS, SCHEMA+"schema.yaml"} | {p+"SKILL.md" for p in PREFIXES[1:]}
+REQUIRED = (FIXED - {ISOLATION} - RELEASE_MODULES) | {DEPS, SCHEMA+"schema.yaml"} | {p+"SKILL.md" for p in PREFIXES[1:]}
 
 
 class Problem(Exception):
@@ -32,11 +33,11 @@ class Problem(Exception):
         self.code = code
 
 
-def git(root, *args, remote=False):
+def git(root, *args, remote=False, stdin=None):
     try:
         result = subprocess.run(["git", "-C", root, *args], env=dict(os.environ,
             GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0"), timeout=90,
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True)
+            input=stdin, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True)
         return result.stdout
     except (subprocess.SubprocessError, OSError):
         if remote:
@@ -70,12 +71,12 @@ def snapshot(location, revision):
         else:
             raise Problem("Use a full commit ID or an exact tag")
     with tempfile.TemporaryDirectory() as tmp:
-        def run(*args):
-            return git(tmp, *args, remote=True)
+        def run(*args, **kwargs):
+            return git(tmp, *args, remote=True, **kwargs)
         run("init", "-q", "--bare")
         run("fetch", "--quiet", "--depth=1", "--no-tags", "--no-recurse-submodules", "--", location, ref)
         commit = run("rev-parse", "--verify", "FETCH_HEAD^{commit}").decode().strip()
-        blobs, paths = {}, set()
+        objects, paths = {}, set()
         for line in run("ls-tree", "-rz", commit).split(b"\0"):
             if not line:
                 continue
@@ -88,13 +89,32 @@ def snapshot(location, revision):
             if not allowed(name) or name.casefold() in paths or not header.startswith(b"100644 blob "):
                 raise Problem("Invalid managed source file", 4)
             paths.add(name.casefold())
-            blobs[name] = run("cat-file", "blob", header.split()[-1])
+            objects[name] = header.split()[-1]
+        # Request only whitelisted blobs in one Git process. Framing by byte
+        # count preserves binary payloads, embedded newlines and repeated OIDs.
+        packed = run("cat-file", "--batch", stdin=b"".join(oid+b"\n" for oid in objects.values()))
+        cursor, blobs = 0, {}
+        for name, oid in objects.items():
+            end = packed.find(b"\n", cursor)
+            meta = packed[cursor:end].split()
+            if end < 0 or len(meta) != 3 or meta[:2] != [oid, b"blob"] or not meta[2].isdigit():
+                raise Problem("Invalid managed Git object", 4)
+            cursor = end + 1 + int(meta[2])
+            if packed[cursor:cursor+1] != b"\n":
+                raise Problem("Truncated managed Git object", 4)
+            blobs[name] = packed[end+1:cursor]
+            cursor += 1
+        if cursor != len(packed):
+            raise Problem("Unexpected managed Git objects", 4)
         if b"import isolation" in blobs.get("scripts/devflow.py", b"") and ISOLATION not in blobs:
             raise Problem("Missing isolation module", 4)
         if LEGACY_ISOLATION in blobs and blobs[LEGACY_ISOLATION] != blobs.get(ISOLATION):
             raise Problem("Isolation compatibility copy differs from source", 4)
         if REQUIRED - blobs.keys():
             raise Problem("Selected commit lacks required framework files", 4)
+        if target_profile(blobs) == CURRENT and RELEASE_MODULES - blobs.keys():
+            raise Problem("发布模块缺失，请核实版本并用新版独立启动器修复 " +
+                          ", ".join(sorted(RELEASE_MODULES - blobs.keys())), 4)
         return commit, blobs
 
 
@@ -235,18 +255,24 @@ def plan(root, old, lock_state, commit, blobs, remote, locked, flow, out, folder
             changes[CONFIG] = config, state[1] if state else 0o644
         preference = remote if remote != "local" else (old or {}).get("source")
         value = dict(version=1, source=preference, commit=commit, entries=updated)
-        # Compare an explicit protocol declaration in the trusted source without
-        # executing fetched Python. Older releases require exact known hashes.
-        target_profile = profile(updated)
-        if (b'RETAINED_PROTOCOL = "retained-v1"' in blobs["scripts/devflow.py"].splitlines()
-                and b'CURRENT = "retained-v1"' in blobs["scripts/installer.py"].splitlines()):
-            target_profile = CURRENT
-        if target_profile == CURRENT:
-            value.update(version=2, release=release, profile=CURRENT,
+        protocol = target_profile(blobs)
+        if protocol in (CURRENT, LEGACY):
+            value.update(version=2, release=release, profile=protocol,
                          retained=dict((old or {}).get("retained", {})),
                          migrations=list((old or {}).get("migrations", [])))
+            if protocol == LEGACY and old:
+                # Do not reject a rollback when all active changes actually
+                # run legacy profiles. The target must understand every pin.
+                pins = value["retained"]
+                active = {pin_key(folder.parents[2], key) for key, folder in folders.items()}
+                if (any(identity(pins.get(k, old))["profile"] == CURRENT for k in active)
+                        or any(row["previous"]["profile"] == CURRENT for row in value["migrations"])):
+                    raise Problem("Target cannot preserve active profiles. Keep the current version", 3)
+                # The immutable snapshots stay on disk after archival.
+                value["retained"] = {k:v for k,v in pins.items() if v["profile"] != CURRENT}
         if old and old["commit"] != commit and folders:
-            if target_profile != CURRENT:
+            verify_protocol(root, old)
+            if protocol not in (CURRENT, LEGACY):
                 raise Problem("Target cannot preserve active profiles. Keep the current version", 3)
             captured = None
             for key, folder in folders.items():
@@ -369,13 +395,49 @@ def validate(root, flow):
 VERSIONS = ".devflow/versions/"
 SHARED = "shared-v1"
 ISOLATED = "worktree-v1"
-CURRENT = "retained-v1"
-PROFILES = (SHARED, ISOLATED, CURRENT)
+LEGACY = "retained-v1"
+CURRENT = "retained-v2"
+PROFILES = (SHARED, ISOLATED, LEGACY, CURRENT)
 SEMVER = r"v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
 HISTORICAL = {
     "af8ddf346c7bd49630b32f22beb152b9bb77d7700d8ab33ee5b3eff854aa45ad": SHARED,
     "7865ddeb9d540668d4d4afd5bcd7f5132b0d6bd7a2b2746dae05679a7fdfdc0c": ISOLATED,
+    "289ad0ce1a657a608a315b5ee93e7ad6243d81016d6a4c670cb9cc510e0df726": LEGACY,
 }
+
+
+def target_profile(blobs):
+    """Match both protocol markers without executing the fetched scripts."""
+    checker = blobs["scripts/devflow.py"]
+    installer = blobs["scripts/installer.py"]
+    declarations = [re.findall(rb'^' + key + rb'\s*=\s*"([^"]+)"\s*$', body, re.M)
+                    for key, body in ((b"RETAINED_PROTOCOL", checker), (b"CURRENT", installer))]
+    if not any(declarations):
+        historical = HISTORICAL.get(fingerprint(checker))
+        if historical:
+            return historical
+    for protocol in (LEGACY, CURRENT):
+        if declarations == [[protocol.encode()], [protocol.encode()]]:
+            return protocol
+    raise Problem("启动器与阶段检查协议不匹配或不受支持，请先核对框架版本。", 3)
+
+
+def verify_protocol(root, lock):
+    """Check the installed code before selecting an effective profile."""
+    scripts = {}
+    entries = lock["entries"]
+    for name in ("scripts/devflow.py", "scripts/installer.py"):
+        state = read(root, name)
+        if not matches(name, state, entries[name]):
+            raise Problem("Check installed framework: " + name, 3)
+        scripts[name] = state[0]
+    protocol = target_profile(scripts)
+    if protocol == CURRENT:
+        for name in sorted(RELEASE_MODULES):
+            if name not in entries or not matches(name, read(root, name), entries[name]):
+                raise Problem(f"请用新版独立启动器修复发布模块 {name}。", 3)
+    if protocol != identity(lock)["profile"]:
+        raise Problem("安装协议与锁文件不符，请使用新版独立启动器核实并修复。", 3)
 
 
 def profile(entries):
@@ -457,6 +519,63 @@ def evidence_state(folders):
                 files[str(p.relative_to(folder))] = (stat.st_ino, stat.st_mode, stat.st_size, stat.st_mtime_ns)
         result[key] = (folder, folder.stat().st_ino, files)
     return result
+
+
+def release_state(common, flow, *, migrate=None, downgrade=False):
+    """Inspect target journals independently of the initiating change or its worktree."""
+    store = common/"devflow-releases"
+    if not store.exists() and not store.is_symlink():
+        return {}
+    if not store.is_dir() or store.resolve() != store:
+        raise Problem(f"核实交付记录目录 {store}", 3)
+    iso = flow.isolation_module()
+    try:
+        if __package__:
+            from .release_ledger import Ledger
+        else:
+            from release_ledger import Ledger
+    except ImportError as exc:
+        raise Problem("请用新版独立启动器修复发布模块 release_ledger.py。", 3) from exc
+    state = {}
+    for folder in sorted(store.iterdir()):
+        if not re.fullmatch("[0-9a-f]{64}", folder.name):
+            continue
+        operations = folder/"operations"
+        if folder.is_symlink() or not folder.is_dir() or operations.is_symlink():
+            raise Problem(f"核实交付记录目录 {folder}", 3)
+        try:
+            state[folder.name] = iso.evidence(folder)
+            first = next(operations.glob("*.json"), None)
+            if first is None:
+                continue
+            target = iso.load(first)["intent"]["targetId"]
+            ledger = Ledger(iso, common, target)
+            if ledger.folder != folder:
+                raise ValueError("wrong target")
+            pending = ledger.pending()
+            if pending and (downgrade or migrate in pending["members"]):
+                raise Problem(f"先核实 {target} 的未决操作 {pending['operationId']}。", 3)
+            if downgrade:
+                waiting = set()
+                for row in ledger.history():
+                    status = row["outcome"]["status"]
+                    if status == "merged":
+                        waiting.update(row["intent"]["members"])
+                    elif status == "success":
+                        waiting.difference_update(row["intent"]["members"])
+                if waiting:
+                    raise Problem(f"{target} 尚有待发布需求 " + "、".join(sorted(waiting)), 3)
+        except (iso.Blocked, KeyError, TypeError, ValueError, OSError) as exc:
+            raise Problem(f"核实未完成的交付记录 {folder}", 3) from exc
+    return state
+
+
+def lock_targets(locks, iso, common, state):
+    for name in sorted(state):
+        folder = common/"devflow-releases"/name
+        if not folder.is_dir() or folder.resolve() != folder:
+            raise Problem("Plan expired", 3)
+        locks.enter_context(iso.lock(folder))
 
 
 def pin_key(master, key):
@@ -572,6 +691,11 @@ def restore_snapshots(location, repairs, before, changes, out):
 
 def linked_profile(root, master, key, lock, flow):
     """A migrated branch can be based on a commit predating the installation upgrade."""
+    if lock:
+        verify_protocol(root, lock)
+    elif (root/DEPS).exists() or ((root/"scripts/devflow.py").is_file()
+                                and section((read(root, RULES) or (b"",))[0])):
+        raise Problem(f"已接入的项目缺少 {LOCK}，请先恢复原锁。", 3)
     if not key or not (root/".git").is_file():
         return root, lock
     iso = flow.isolation_module()
@@ -580,10 +704,19 @@ def linked_profile(root, master, key, lock, flow):
         return root, lock
     current = load_lock(read(primary, LOCK), flow)
     if not current:
+        if lock:
+            raise Problem(f"请先恢复主工作树的 {LOCK}。", 3)
         return root, lock
+    verify_protocol(primary, current)
     token = pin_key(master, key)
     migrations = [row for row in current.get("migrations", []) if row["key"] == token]
     if not migrations:
+        if token in current.get("retained", {}):
+            verified(primary, current)
+        expected = current.get("retained", {}).get(token, current)
+        active = lock and lock.get("retained", {}).get(token, lock)
+        if not active or identity(expected) != identity(active):
+            raise Problem(f"核对 {key} 原工作树版本及主仓保留记录。", 3)
         return root, lock
     try:
         ws = iso.Workspace(argparse.Namespace(change=key, change_root=master), root)
@@ -682,6 +815,7 @@ def migration(args, root, master, raw, old, flow, journal, out):
         raise Problem("Use --base and --path together")
     args.action = "start"
     workspace = iso.Workspace(args, root)
+    releases = release_state(workspace.common, flow, migrate=key)
     if git(root, "diff", "--cached", "--name-only", "--", LOCK):
         raise Problem("Review staged lock file before migration", 3)
 
@@ -720,7 +854,7 @@ def migration(args, root, master, raw, old, flow, journal, out):
         out.update(change=key, previous=pin, to=old["commit"], toRelease=old.get("release"),
                    changedStages=different, review=affected, needsWorkspace=requires_tree,
                    dryRun=args.dry_run)
-        return flow.digest(token, fingerprint(raw[0]), iso.evidence(folder), str(args.path),
+        return flow.digest(token, fingerprint(raw[0]), iso.evidence(folder), releases, str(args.path),
                            args.base, different, sorted(folders), flow.implementation(root, folder))
 
     try:
@@ -736,8 +870,10 @@ def migration(args, root, master, raw, old, flow, journal, out):
                 workspace.store.mkdir(exist_ok=True)
             if workspace.store.is_dir():
                 locks.enter_context(iso.lock(workspace.store))
+            lock_targets(locks, iso, workspace.common, releases)
             locks.enter_context(iso.lock(folder))
-            if raw != read(root, LOCK) or preview() != plan_id:
+            if (raw != read(root, LOCK) or preview() != plan_id
+                    or releases != release_state(workspace.common, flow, migrate=key)):
                 raise Problem("Migration plan expired. Repeat --dry-run", 3)
             updated = dict(old, retained=dict(old["retained"]), migrations=list(old["migrations"]))
             del updated["retained"][token]
@@ -746,6 +882,8 @@ def migration(args, root, master, raw, old, flow, journal, out):
             data = flow.yaml.safe_dump(updated, sort_keys=True).encode()
             def verify():
                 validate(root, flow)
+                if releases != release_state(workspace.common, flow):
+                    raise Problem("Plan expired", 3)
                 if args.path:
                     out["workspace"] = workspace.create(args)
             apply(root, journal, {LOCK:raw}, {LOCK:(data,raw[1])}, verify)
@@ -811,6 +949,7 @@ def execute(args, out):
         return
     if args.command == "doctor":
         try:
+            verify_protocol(root, old)
             verified(root, old)
         except Problem as exc:
             raise Problem(str(exc)) from exc
@@ -847,6 +986,8 @@ def execute(args, out):
             if pin["repo"] != root.name:
                 raise Problem("Verify original repository: "+pin["repo"], 3)
     try:
+        common = (root/git(root, "rev-parse", "--git-common-dir").decode().strip()).resolve()
+        releases = release_state(common, flow, downgrade=target_profile(blobs) != CURRENT)
         folders = inventory(root, master, flow) if old else {}
         initial = evidence_state(folders)
     except Problem as exc:
@@ -874,19 +1015,21 @@ def execute(args, out):
                     raise Problem("Approval inputs changed. Review project files", 3)
             elif repairs:
                 verified(root, old)
-            if old and evidence_state(inventory(root, master, flow)) != initial:
+            if (old and evidence_state(inventory(root, master, flow)) != initial
+                    or releases != release_state(common, flow)):
                 raise Problem("Concurrent change. Repeat --dry-run", 3)
         iso = flow.isolation_module()
         try:
             with ExitStack() as locks:
-                common = root/git(root, "rev-parse", "--git-common-dir").decode().strip()
                 locks.enter_context(iso.lock(common))
                 store = common/"devflow-isolation"
                 if store.is_dir():
                     locks.enter_context(iso.lock(store))
+                lock_targets(locks, iso, common, releases)
                 for folder in sorted(folders.values()):
                     locks.enter_context(iso.lock(folder))
-                if old and evidence_state(inventory(root, master, flow)) != initial:
+                if (old and evidence_state(inventory(root, master, flow)) != initial
+                        or releases != release_state(common, flow)):
                     raise Problem("Plan expired", 3)
                 inputs = protected_inputs(root, folders, old, flow) if compare else None
                 apply(root, journal, before, changes, verify)
@@ -925,10 +1068,45 @@ def display_version(commit, release, other=None):
     return f"{release or '未标版本'}（{commit[:size]}）"
 
 
+def release_summary(out, verbose):
+    lines = []
+    states = {"planned":"计划已核对", "staged":"已试合", "conflicts":"待解决冲突",
+              "frozen":"已固定候选", "exported":"已导出", "ready":"已登记执行意图",
+              "registered":"操作已登记，请查询结果", "merged":"已合入待发布",
+              "success":"已交付", "unknown":"结果待核实", "failed":"执行失败",
+              "not-executed":"确认未执行", "stale":"计划已过期", "no-changes":"无待发改动",
+              "invalid":"输入无效", "blocked":"操作受阻", "recovery":"需核对恢复记录"}
+    state = out.get("state")
+    if state:
+        lines.append("状态    " + states.get(state, state))
+    for key, label in (("main","主干"), ("base","生产"), ("commit","候选"), ("releaseId","清单")):
+        if key in out:
+            value = out[key] or "未核实"
+            lines.append(f"{label}    " + (value if verbose else value[:12]))
+    if "members" in out:
+        label = "待发需求" if state in ("planned", "frozen", "merged", "no-changes") else "涉及需求"
+        lines.append(label + "    " + ("、".join(out["members"]) or "无"))
+    if out.get("conflicts"):
+        lines.append("冲突路径    " + "、".join(out["conflicts"]))
+    receipt = out.get("receipt") or out.get("outcome", {}).get("receipt")
+    if receipt:
+        lines.append(f"回执    {receipt}")
+    for key, label in (("operationId","操作编号"), ("path","目录"), ("run","运行编号"),
+                       ("purpose","用途"), ("next","下一步")):
+        if out.get(key) is not None:
+            lines.append(f"{label}    {out[key]}")
+    if verbose:
+        for key, label in (("excluded","排除项"), ("groups","整版审批范围"),
+                           ("memberScopes","逐项审批范围")):
+            if out.get(key):
+                lines.append(f"{label}    " + json.dumps(out[key], ensure_ascii=False))
+    return lines
+
+
 def human(command, out, code, verbose):
     heading = {"init":"安装", "update":"更新", "version":"版本", "doctor":"环境检查",
                "inspect":"阶段指引", "check":"阶段检查", "workspace":"工作区",
-               "candidate":"候选版本", "migrate":"需求迁移"}.get(command, "命令")
+               "candidate":"候选版本", "migrate":"需求迁移", "release":"整版交付"}.get(command, "命令")
     lines = []
     if code:
         state = {2:"输入或依赖异常", 3:"操作受阻", 4:"获取版本失败",
@@ -942,11 +1120,11 @@ def human(command, out, code, verbose):
             lines.append("当前版本    "+display_version(out["from"], out.get("fromRelease")))
         if out.get("partial"):
             lines.append("已恢复部分缺失文件，本地修改已保留")
-        if out.get("conflicts"):
+        if out.get("conflicts") and command != "release":
             lines.append("请核对本地修改    " + "、".join(out["conflicts"]))
         if out.get("missing"):
             lines.append("待处理    " + "、".join(out["missing"]))
-        if out.get("hint"):
+        if out.get("hint") and out["hint"] not in out.get("missing", []):
             lines.append(out["hint"])
         if out.get("diagnostics"):
             messages = {
@@ -959,11 +1137,15 @@ def human(command, out, code, verbose):
                 "Plan expired":"项目发生变化，请重新预演。",
             }
             lines.extend(messages.get(msg, msg) for msg in out["diagnostics"])
-        lines.append({2:"请检查参数与依赖，运行 devflow --help 查看用法。",
-                      3:"处理上述问题后重试。升级前可运行 devflow update --dry-run。",
-                      4:"请检查仓库访问权限、网络及指定版本。",
-                      5:"请核对原版本并运行 devflow doctor。",
-                      6:"暂停写入，备份 devflow-active 并按 FLOW.md 核对恢复记录。"}.get(code,""))
+        if command == "release" or out.get("next"):
+            if not out.get("next"):
+                lines.append("请先核对交付记录，暂勿重复执行。")
+        else:
+            lines.append({2:"请检查参数与依赖，运行 devflow --help 查看用法。",
+                          3:"处理上述问题后重试。升级前可运行 devflow update --dry-run。",
+                          4:"请检查仓库访问权限、网络及指定版本。",
+                          5:"请核对原版本并运行 devflow doctor。",
+                          6:"暂停写入，备份 devflow-active 并按 FLOW.md 核对恢复记录。"}.get(code,""))
     elif command in ("init","update"):
         counts = list(out["changes"].values())
         status = ("预演，未写入" if out["dryRun"] else
@@ -999,6 +1181,8 @@ def human(command, out, code, verbose):
             lines.append("进入编码前需独立工作区")
         if out.get("dryRun"):
             lines.append("确认后将 --dry-run 替换为 --apply "+out["plan"])
+    elif command == "release":
+        lines.append("DevFlow 整版交付")
     else:
         lines.append("DevFlow 阶段指引" if command == "inspect" else
                      f"DevFlow {heading}"+("完成" if command in ("workspace","candidate") else "通过"))
@@ -1015,6 +1199,8 @@ def human(command, out, code, verbose):
                 lines.append(f"{label}    {out[key]}")
         if command == "candidate" and "diff" in out and not verbose:
             lines.append("使用 --verbose 查看完整差异后再复核来源。")
+    if command == "release" or (command == "check" and ("memberScopes" in out or "next" in out)):
+        lines.extend(release_summary(out, verbose))
     if out.get("effective"):
         value = out["effective"]
         lines.append("需求有效版本    "+display_version(value["commit"],value.get("release"),
@@ -1035,13 +1221,23 @@ def human(command, out, code, verbose):
                     name = {"profile":"规则", "commit":"提交", "repo":"仓库",
                             "snapshot":"材料摘要", "release":"发布版本"}.get(name,name)
                 lines.append(f"{label}    {name}    {value}")
-        if "diff" in out:
+        if "diff" in out and command == "candidate":
             lines.extend(out["commits"])
             lines.append(out["diff"])
     return "\n".join(lines)
 
 
+def release_error(result, code):
+    state, next_action = {2: ("invalid", "check-input"), 6: ("recovery", "recover")}.get(
+        code, ("blocked", "review"))
+    return {"version": 1, "state": state, "next": next_action,
+            "missing": [result.get("hint", "verify release evidence")],
+            **result, "allowed": False}
+
+
 def emit(args, result, code=0):
+    if args.command == "release" and code:
+        result = release_error(result, code)
     if args.json:
         print(json.dumps(result, ensure_ascii=False))
     else:
@@ -1058,7 +1254,12 @@ class Parser(argparse.ArgumentParser):
 
     def error(self, message):
         if "--json" in sys.argv:
-            print(json.dumps({"status": "error", "diagnostics": ["Invalid arguments. Check --help and use --locked or --version separately."]}))
+            if sys.argv[1:2] == ["release"]:
+                error = "Invalid release arguments. Check release --help."
+                result = release_error(dict(status="error", diagnostics=[error], missing=[error]), 2)
+            else:
+                result = {"status": "error", "diagnostics": ["Invalid arguments. Check --help and use --locked or --version separately."]}
+            print(json.dumps(result))
             self.exit(2)
         super().error("参数有误，请运行 devflow --help 查看用法")
 
@@ -1068,7 +1269,8 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     descriptions = {"init":"安装或更新框架", "update":"兼容升级或预演", "version":"离线查询项目和需求版本",
                         "doctor":"检查本地安装", "migrate":"显式迁移单个需求", "inspect":"查看有效指引",
-                        "check":"核对阶段证据", "workspace":"管理工作区", "candidate":"核实候选版本"}
+                        "check":"核对阶段证据", "workspace":"管理工作区", "candidate":"核实候选版本",
+                        "release":"准备整版交付、记录尝试与恢复结果"}
     for name, label in descriptions.items():
         cmd = commands.add_parser(name, help=label, description=label)
         cmd.add_argument("--root", type=Path, default=Path("."))

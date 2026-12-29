@@ -6,7 +6,8 @@ from pathlib import Path
 import re
 import sys
 
-if __name__ == "__main__" and sys.argv[1:2] and sys.argv[1] not in ("inspect", "check", "workspace", "candidate"):
+COMMANDS = ("inspect", "check", "workspace", "candidate", "release")
+if __name__ == "__main__" and sys.argv[1:2] and sys.argv[1] not in COMMANDS:
     sys.dont_write_bytecode = True
     from installer import main as install_main
     sys.exit(install_main())
@@ -52,7 +53,7 @@ def isolation_module():
 
 
 # Bump this marker if retained scope calculation or manifest semantics change.
-RETAINED_PROTOCOL = "retained-v1"
+RETAINED_PROTOCOL = "retained-v2"
 STAGES = "prd td coding test deploy".split()
 
 
@@ -191,7 +192,18 @@ def implementation(root, change, view=None):
     return digest(str(root), [(name, *records[name]) for name in sorted(records)])
 
 
-def check(args, root, stages):
+def release_module():
+    try:
+        if __package__:
+            from . import release
+        else:
+            import release
+        return release
+    except ImportError as exc:
+        raise Invalid("请使用新版独立启动器修复发布模块") from exc
+
+
+def check(args, root, stages, *, member_only=False):
     isolation = isolation_module()
     require(args.action in ACTIONS, "choose a supported action")
     require(re.fullmatch(r"[a-z0-9][a-z0-9-]*", args.change or ""), "check change id")
@@ -203,7 +215,23 @@ def check(args, root, stages):
     shared = getattr(args, "shared", False)
     if shared and (change/"isolation.json").exists():
         raise isolation.Blocked("Verify change migration and workspace binding")
-    ws = None if shared else isolation.for_check(args, root, change)
+    if args.action in ACTIONS[3:]:
+        declared = (change / "releases").exists()
+        requested = args.release or args.input
+        if args.protocol == RETAINED_PROTOCOL and (declared or requested or args.managed):
+            if not declared and not requested and args.action != "production":
+                repo_key = isolation.trees(root)[0][0].name
+                delivery = isolation.load(change/"gates.json", {}).get("deliveries", {}).get(repo_key, {})
+                if delivery.get("environment") != "documentation":
+                    raise isolation.Blocked("declare release targets and verify candidate")
+            else:
+                return release_module().dispatch(sys.modules[__name__], args, root)
+        elif requested:
+            raise isolation.Blocked("旧流程不能使用整版证据，请核实版本或显式 migrate")
+    # A merged member is verified from its immutable source, not today's branch tip.
+    if member_only:
+        require(args.action == "test", "invalid member check")
+    ws = None if shared or member_only else isolation.for_check(args, root, change)
     repo = ws.repo if ws else root.name
     index = change / "gates.json"
     if not index.exists():
@@ -311,6 +339,8 @@ def routed(root, args, lock):
     stages = inspect(root)
     result = dict(version=1, stages=stages)
     args.home = home
+    args.managed = bool(lock) or (root / "scripts/devflow.py").exists()
+    args.protocol = RETAINED_PROTOCOL
     if home != root:
         result["effectiveRoot"] = str(home)
     if not lock:
@@ -326,6 +356,7 @@ def routed(root, args, lock):
                 if home != root:
                     plan["sources"][0] = str(home/plan["sources"][0])
     effective = args.view["pin"] if args.view else installer.identity(lock)
+    args.protocol = effective["profile"]
     args.shared = effective["profile"] == installer.SHARED
     result.update(commit=lock["commit"], release=lock.get("release"),
                   effective=effective,
@@ -336,13 +367,15 @@ def routed(root, args, lock):
 
 def main():
     parser = installer.Parser(prog="devflow")
-    parser.add_argument("command", choices=["inspect", "check", "workspace", "candidate"])
+    parser.add_argument("command", choices=COMMANDS)
     parser.add_argument("--root", type=Path, default=Path("."))
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--change-root", type=Path)
     parser.add_argument("--change")
     parser.add_argument("--action")
+    parser.add_argument("--input", type=Path, help="整版交付 JSON 事实文件")
+    parser.add_argument("--release", help="整版清单摘要")
     try:
         isolation = isolation_module()
     except (OSError, TypeError, ValueError, KeyError, yaml.YAMLError):
@@ -363,7 +396,11 @@ def main():
         lock = installer.load_lock(raw, sys.modules[__name__])
         output = routed(root, args, lock)
         stages = output["stages"]
-        if args.command in ("workspace", "candidate"):
+        if args.command == "release":
+            if args.protocol != RETAINED_PROTOCOL:
+                raise isolation.Blocked("旧流程请按原版交付或显式 migrate")
+            output = release_module().dispatch(sys.modules[__name__], args, root)
+        elif args.command in ("workspace", "candidate"):
             if args.shared:
                 raise isolation.Blocked("旧共享目录需求请先用 devflow migrate 预演迁移。")
             result = isolation.execute(args, root)

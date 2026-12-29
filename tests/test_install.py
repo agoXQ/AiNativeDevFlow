@@ -10,6 +10,7 @@ import unittest
 HOME = Path(__file__).resolve().parents[1]
 OFFICIAL = 'https://github.com/agoXQ/AiNativeDevFlow.git'
 LOCK = '.devflow/lock.yaml'
+SINGLE_RELEASE = '84e82c2120f2ff780565cee6c68ed9d0c5e96bc2'
 
 
 class Install(unittest.TestCase):
@@ -56,6 +57,223 @@ class Install(unittest.TestCase):
     def test_update_without_lock(self):
         self.assertIn("init", str(self.cli("update", code=2)))
         self.assertFalse((self.dest/LOCK).exists())
+
+    def test_release_profile(self):
+        self.cli("init")
+        change = self.changes(1)[0]
+        info = self.cli("inspect", "--change", change.name)
+        self.assertEqual(info["effective"]["profile"], "retained-v2")
+        for name in ("release.py", "release_ledger.py"):
+            self.assertEqual((self.dest/"scripts"/name).read_bytes(),
+                             (self.src/"scripts"/name).read_bytes())
+        self.assertIn("release", self.text_cli("--help"))
+        lock = (self.dest/LOCK).read_bytes()
+        (self.dest/"scripts/release_ledger.py").unlink()
+        self.assertIn("release_ledger.py", str(self.cli("doctor", code=2)))
+        self.cli("update", "--locked")
+        self.assertEqual((self.dest/LOCK).read_bytes(), lock)
+        self.cli("doctor")
+
+    def test_release_protocol_requires_matching_pair(self):
+        # Neither marker may silently take precedence over the other.
+        script = self.src/"scripts/devflow.py"
+        script.write_text(script.read_text().replace('RETAINED_PROTOCOL = "retained-v2"',
+                                                      'RETAINED_PROTOCOL = "retained-v1"'))
+        self.commit()
+        self.cli("init", code=3)
+        self.assertFalse((self.dest/LOCK).exists())
+
+    def test_release_protocol_missing_module(self):
+        module = self.src/"scripts/release.py"
+        module.unlink()
+        (self.src/"FLOW.md").write_text("incomplete distribution")
+        self.commit()
+        self.assertIn("release.py", str(self.cli("init", code=4)))
+        self.assertFalse((self.dest/LOCK).exists())
+
+    def test_release_upgrade_legacy_profile(self):
+        import yaml
+        self.cli("init", "--source", HOME, "--version", SINGLE_RELEASE)
+        app = self.dest/"app"
+        def publish_source(content):
+            app.write_text(content)
+            self.git(self.dest, "add", "app")
+            self.git(self.dest, "commit", "-qm", content)
+            return self.git(self.dest, "rev-parse", "HEAD")
+        production = publish_source("P")
+        first = publish_source("P+A")
+        change = self.changes(1)[0]
+        original = (change/"gates.json").read_bytes()
+        # A legacy launcher did not write a profile. Resolve by the known checker digest.
+        path = self.dest/LOCK
+        record = yaml.safe_load(path.read_text())
+        self.assertEqual(record["profile"], "retained-v1")
+        legacy = {k:record[k] for k in ("source","commit","entries")}
+        path.write_text(yaml.safe_dump(dict(legacy, version=1)))
+        args = ("--change", change.name)
+        self.assertEqual(self.cli("inspect", *args)["effective"]["profile"], "retained-v1")
+        self.cli("update")
+        self.assertEqual(self.cli("inspect", *args)["effective"]["profile"], "retained-v1")
+        second = change.parent/"new"
+        (second/"releases").mkdir(parents=True)
+        self.assertEqual(self.cli("inspect","--change",second.name)["effective"]["profile"],
+                         "retained-v2")
+        main = publish_source("P+A+B")
+        target = dict(repoId="team/backend", repo=self.dest.name, ref="refs/heads/trunk",
+                      environment="prod", targetId="prod/backend", trigger="manual")
+        (second/"releases/targets.json").write_text(json.dumps(dict(version=1, targets=[target])))
+        input_path = self.base/"request.json"
+        input_path.write_text(json.dumps(dict(version=1, target=target, source=None,
+            observed=dict(base=production, main=main, revision="r0", baseProof="record", mainProof="branch"),
+            dependencies=[], associations=[
+                dict(commit=first, change=change.name, disposition="included", proof="A"),
+                dict(commit=main, change=second.name, disposition="included", proof="B")])))
+        blocked = self.cli("release", "--action", "plan", "--change", second.name,
+                           "--input", input_path, code=3)
+        self.assertIn(change.name, str(blocked["missing"]))
+        self.assertIn("migrate", str(blocked["missing"]))
+        self.assertFalse((self.dest/".git/devflow-releases").exists())
+        before = path.read_bytes()
+        self.cli("update","--source",HOME,"--version",SINGLE_RELEASE,code=3)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual((change/"gates.json").read_bytes(), original)
+
+    def test_release_legacy_installer_skipped_modules(self):
+        import yaml
+        self.cli("init")
+        path = self.dest/LOCK
+        record = yaml.safe_load(path.read_text())
+        for name in ("scripts/release.py", "scripts/release_ledger.py"):
+            (self.dest/name).unlink(missing_ok=True)
+            record["entries"].pop(name, None)
+        legacy = {k:record[k] for k in ("source","commit","entries")}
+        path.write_text(yaml.safe_dump(dict(legacy, version=1)))
+        self.assertIn("启动器", str(self.cli("doctor", code=2)))
+        self.cli("update", "--version", self.a)
+        self.cli("doctor")
+        self.assertEqual(yaml.safe_load(path.read_text())["profile"], "retained-v2")
+
+    def test_release_display(self):
+        from scripts import installer
+        data = dict(main="a"*40, base="b"*40, version=1, state="planned",
+                    members=["feature-a", "feature-b"], plan="c"*64, next="stage")
+        summary = installer.human("release", data, 0, False)
+        for field in ("主干", "生产", "待发", "feature-a", "feature-b", "下一步", "stage"):
+            self.assertIn(field, summary)
+        self.assertNotIn(data["main"], summary)
+        detail = installer.human("release", data, 0, True)
+        self.assertIn(data["main"], detail)
+        self.assertIn(data["plan"], detail)
+        conflicts = installer.human("release", dict(data, state="conflicts",
+            conflicts=["api/orders.py"], next="resolve"), 0, False)
+        self.assertIn("api/orders.py", conflicts)
+        receipt = installer.human("release", dict(state="success", next="archive",
+                                  outcome={"receipt":"job-71"}), 0, False)
+        self.assertIn("job-71", receipt)
+        self.assertIn("已交付", receipt)
+        intent = installer.human("release", dict(data, state="registered", next="query"), 0, False)
+        self.assertIn("查询", intent)
+        self.assertNotIn("已交付", intent)
+        for subject in ("check","release"):
+            blocked = installer.human(subject, dict(data, missing=["main changed"], next="plan"), 3, False)
+            self.assertIn("main changed", blocked)
+            self.assertIn("plan", blocked)
+
+    def test_release_error_contract(self):
+        for options in (("--bad-option",), ("--action", "plan")):
+            with self.subTest(options=options):
+                response = self.cli("release", *options, code=2)
+                self.assertFalse(response.get("allowed", True))
+                self.assertEqual(response.get("version"), 1)
+                self.assertTrue(response.get("missing"))
+                self.assertTrue(response.get("state"))
+                self.assertTrue(response.get("next"))
+
+    def test_release_restore_missing_lock(self):
+        self.cli("init")
+        change = self.changes(1)[0]
+        (self.dest/LOCK).unlink()
+        result = self.cli("inspect", "--change", change.name, code=3)
+        self.assertIn(LOCK, str(result))
+
+    def test_release_retained_worktree(self):
+        self.cli("init", "--source", HOME, "--version", SINGLE_RELEASE)
+        self.git(self.dest, "add", ".")
+        self.git(self.dest, "commit", "-qm", "base")
+        base = self.git(self.dest, "rev-parse", "HEAD")
+        change = self.changes(1)[0]
+        path = self.base/"work"
+        self.cli("workspace", "--action", "start", "--change", change.name, "--base", base,
+                 "--path", path)
+        key = ("--root", path, "--change-root", self.dest, "--change", change.name)
+        before = self.cli("inspect", *key)["effective"]
+        binding = (change/"isolation.json").read_bytes()
+        self.cli("update")
+        self.assertEqual(self.cli("inspect", *key)["effective"], before)
+        self.assertEqual(binding, (change/"isolation.json").read_bytes())
+        self.assertEqual(before["profile"], "retained-v1")
+        guide = next((self.dest/".devflow/versions").rglob("FLOW.md"))
+        guide.write_text("broken")
+        blocked = self.cli("inspect", *key, code=3)
+        self.assertIn("FLOW.md", str(blocked))
+
+    def test_release_pending_operation_blocks_downgrade(self):
+        from scripts import isolation
+        from scripts.release_ledger import Ledger
+        self.cli("init")
+        master = self.dest/".git"
+        ledger = Ledger(isolation, master, "prod")
+        original = (self.dest/LOCK).read_bytes()
+        with ledger.locked([]):
+            ledger.begin(dict(operationId="op1", targetId="prod", op="merge",
+                              commit="b"*40, members=["a"], releaseId="a"*64))
+        options = ("update", "--source", HOME, "--version", SINGLE_RELEASE)
+        self.assertIn("op1", str(self.cli(*options, "--dry-run", code=3)))
+        with ledger.locked([]):
+            ledger.record("a"*64, dict(operationId="op1", status="merged",
+                                      proof="head", commit="b"*40), lambda *_: {})
+        self.assertIn("待发布", str(self.cli(*options, code=3)))
+        self.assertEqual(original, (self.dest/LOCK).read_bytes())
+
+    def test_release_old_only_compatible_rollback(self):
+        options = ("--source", HOME, "--version", SINGLE_RELEASE)
+        self.cli("init", *options)
+        change = self.changes(1)[0]
+        self.cli("update")
+        self.cli("update", *options)
+        self.cli("doctor")
+        info = self.cli("inspect", "--change", change.name)
+        self.assertEqual(info["effective"]["profile"], "retained-v1")
+        self.assertEqual(info["effective"]["commit"], SINGLE_RELEASE)
+
+    def test_release_mismatched_active_lock(self):
+        import yaml
+        self.cli("init")
+        self.changes(1)
+        self.advance()
+        path = self.dest/LOCK
+        record = yaml.safe_load(path.read_text())
+        path.write_text(yaml.safe_dump(dict(record, profile="retained-v1")))
+        original = path.read_bytes()
+        self.cli("update", "--dry-run", code=3)
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_release_migrate_pending(self):
+        from scripts import isolation
+        from scripts.release_ledger import Ledger
+        self.cli("init")
+        change = self.changes(1)[0]
+        self.advance()
+        self.cli("update")
+        options = ("migrate", "--change", change.name)
+        plan = self.cli(*options, "--dry-run")["plan"]
+        ledger = Ledger(isolation, self.dest/".git", "prod")
+        with ledger.locked([change]):
+            ledger.begin(dict(operationId="op2", targetId="prod", op="deploy",
+                              commit="c"*40, members=[change.name], releaseId="f"*64,
+                              artifact="a"*64))
+        self.assertIn("op2", str(self.cli(*options, "--dry-run", code=3)))
+        self.cli(*options, "--apply", plan, code=3)
 
     def test_remote(self):
         self.assertEqual(self.cli("init")["to"], self.a)
@@ -395,7 +613,8 @@ class Install(unittest.TestCase):
         self.cli("version", "--change", "absent", code=2)
 
     def test_scope_preservation(self):
-        self.cli("init")
+        # This test checks the pre-manifest implementation() digest.
+        self.cli("init", "--source", HOME, "--version", SINGLE_RELEASE)
         folder = self.changes(1)[0]
         (folder/"specs/demo").mkdir(parents=True)
         for name in ("proposal.md","prd.md","design.md","coding.md","test-report.md",
