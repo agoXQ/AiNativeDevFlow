@@ -111,7 +111,8 @@ class Lifecycle(unittest.TestCase):
     def test_retry_after_one_registration(self):
         ws = self.workspace()
         args = SimpleNamespace(command="workspace", action="start", change="a",
-                               change_root=self.repo, base=self.base, path=self.a)
+                               change_root=self.repo, base=self.base, path=self.a,
+                               generation=None, reason=None)
         real = iso.save
         def interrupt(file, data, previous=None):
             if file == ws.index:
