@@ -20,11 +20,13 @@ END = b"<!-- devflow:end -->"
 ISOLATION = "scripts/isolation.py"
 LEGACY_ISOLATION = ".agents/skills/devflow-coding/scripts/isolation.py"
 RELEASE_MODULES = {"scripts/release.py", "scripts/release_ledger.py"}
-FIXED = RELEASE_MODULES | {ISOLATION, RULES, "FLOW.md", "scripts/devflow.py", "scripts/installer.py", "review-template.md"}
+WORKSPACE_PROTOCOL = "persistent-v1"
+WORKSPACE_MODULES = {"scripts/progress.py", "scripts/profiles.py"}
+FIXED = RELEASE_MODULES | WORKSPACE_MODULES | {ISOLATION, RULES, "FLOW.md", "scripts/devflow.py", "scripts/installer.py", "review-template.md"}
 DEPS = ".devflow/requirements.txt"
 SCHEMA = "openspec/schemas/devflow/"
 PREFIXES = (SCHEMA,) + tuple(".agents/skills/devflow-" + s + "/" for s in "prd td coding test deploy".split())
-REQUIRED = (FIXED - {ISOLATION} - RELEASE_MODULES) | {DEPS, SCHEMA+"schema.yaml"} | {p+"SKILL.md" for p in PREFIXES[1:]}
+REQUIRED = (FIXED - {ISOLATION} - RELEASE_MODULES - WORKSPACE_MODULES) | {DEPS, SCHEMA+"schema.yaml"} | {p+"SKILL.md" for p in PREFIXES[1:]}
 
 
 class Problem(Exception):
@@ -36,7 +38,7 @@ class Problem(Exception):
 def git(root, *args, remote=False, stdin=None):
     try:
         result = subprocess.run(["git", "-C", root, *args], env=dict(os.environ,
-            GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0"), timeout=90,
+            GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0", GIT_NO_REPLACE_OBJECTS="1"), timeout=90,
             input=stdin, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True)
         return result.stdout
     except (subprocess.SubprocessError, OSError):
@@ -93,19 +95,7 @@ def snapshot(location, revision):
         # Request only whitelisted blobs in one Git process. Framing by byte
         # count preserves binary payloads, embedded newlines and repeated OIDs.
         packed = run("cat-file", "--batch", stdin=b"".join(oid+b"\n" for oid in objects.values()))
-        cursor, blobs = 0, {}
-        for name, oid in objects.items():
-            end = packed.find(b"\n", cursor)
-            meta = packed[cursor:end].split()
-            if end < 0 or len(meta) != 3 or meta[:2] != [oid, b"blob"] or not meta[2].isdigit():
-                raise Problem("Invalid managed Git object", 4)
-            cursor = end + 1 + int(meta[2])
-            if packed[cursor:cursor+1] != b"\n":
-                raise Problem("Truncated managed Git object", 4)
-            blobs[name] = packed[end+1:cursor]
-            cursor += 1
-        if cursor != len(packed):
-            raise Problem("Unexpected managed Git objects", 4)
+        blobs = unpack(objects, packed, 4)
         if b"import isolation" in blobs.get("scripts/devflow.py", b"") and ISOLATION not in blobs:
             raise Problem("Missing isolation module", 4)
         if LEGACY_ISOLATION in blobs and blobs[LEGACY_ISOLATION] != blobs.get(ISOLATION):
@@ -115,10 +105,56 @@ def snapshot(location, revision):
         if target_profile(blobs) == CURRENT and RELEASE_MODULES - blobs.keys():
             raise Problem("发布模块缺失，请核实版本并用新版独立启动器修复 " +
                           ", ".join(sorted(RELEASE_MODULES - blobs.keys())), 4)
+        if workspace_protocol(blobs) and WORKSPACE_MODULES - blobs.keys():
+            raise Problem("工作区模块缺失，请核实来源 " +
+                          ", ".join(sorted(WORKSPACE_MODULES - blobs.keys())), 4)
         return commit, blobs
 
 
+def unpack(objects, packed, code):
+    cursor, blobs = 0, {}
+    for name, oid in objects.items():
+        end = packed.find(b"\n", cursor)
+        meta = packed[cursor:end].split()
+        if end < 0 or len(meta) != 3 or meta[:2] != [oid, b"blob"] or not meta[2].isdigit():
+            raise Problem("Invalid managed Git object", code)
+        cursor = end + 1 + int(meta[2])
+        if packed[cursor:cursor+1] != b"\n":
+            raise Problem("Truncated managed Git object", code)
+        blobs[name] = packed[end+1:cursor]
+        cursor += 1
+    if cursor != len(packed):
+        raise Problem("Unexpected managed Git objects", code)
+    return blobs
+
+
+class CommittedInstall:
+    """Read only installation data at a verified commit, without checkout or filters."""
+    def __init__(self, primary, oid):
+        # Include only Git paths relevant to an installation. Never fetch a business
+        # file to fill a missing tracked framework entry.
+        objects = {}
+        paths = [LOCK, VERSIONS, *sorted(FIXED), DEPS, *PREFIXES]
+        for row in git(primary, "ls-tree", "-rz", oid, "--", *paths).split(b"\0"):
+            if not row:
+                continue
+            meta, name = row.split(b"\t", 1)
+            path = name.decode()
+            mode, kind, obj = meta.split()
+            if kind != b"blob" or mode != b"100644" or path in objects:
+                raise Problem("核实历史安装文件类型及权限 " + path, 3)
+            objects[path] = obj
+        self.files = {}
+        if objects:
+            packed = git(primary, "cat-file", "--batch",
+                         stdin=b"".join(v+b"\n" for v in objects.values()))
+            for path, data in unpack(objects, packed, 3).items():
+                self.files[path] = (data, 0o644)
+
+
 def read(root, name):
+    if isinstance(root, CommittedInstall):
+        return root.files.get(name)
     path = root
     for part in name.split("/"):
         path = path/part
@@ -217,7 +253,7 @@ def configure(state, flow, out):
     return merged
 
 
-def plan(root, old, lock_state, commit, blobs, remote, locked, flow, out, folders, release):
+def plan(root, old, lock_state, commit, blobs, remote, locked, flow, out, folders, release, choices):
     entries = old["entries"] if old else {}
     before, changes, updated = {LOCK: lock_state}, {}, {}
     for name in sorted(entries.keys() | blobs.keys()):
@@ -274,13 +310,19 @@ def plan(root, old, lock_state, commit, blobs, remote, locked, flow, out, folder
             verify_protocol(root, old)
             if protocol not in (CURRENT, LEGACY):
                 raise Problem("Target cannot preserve active profiles. Keep the current version", 3)
-            captured = None
+            captured = {}
             for key, folder in folders.items():
                 token = pin_key(folder.parents[2], key)
                 if token not in value["retained"]:
-                    if captured is None:
-                        captured = capture(root, old, lock_state, before, changes)
-                    value["retained"][token] = dict(captured, repo=root.name)
+                    choice = choices[key]
+                    origin, original = choice.get("original", (root, old))
+                    if origin not in captured:
+                        captured[origin] = capture(root, original, read(origin, LOCK), before,
+                                                   changes, origin, choice.get("linked_pin"))
+                    retained = dict(captured[origin], repo=root.name)
+                    if protocol == LEGACY and retained["profile"] == CURRENT:
+                        raise Problem("Target cannot preserve active profiles", 3)
+                    value["retained"][token] = retained
         if old and old["commit"] == commit and old["entries"] == updated and old["source"] == preference:
             value = old
         out["retained"] = {k:v["commit"] for k,v in value.get("retained", {}).items()
@@ -348,6 +390,8 @@ def apply(root, journal, before, changes, verify):
             (root/LOCK).parent.mkdir(exist_ok=True)
             replace(root/LOCK, changes[LOCK])
             written.append(LOCK)
+            if read(root, LOCK) != changes[LOCK]:
+                raise Problem("Concurrent edit: " + LOCK, 3)
     except (Exception, KeyboardInterrupt) as exc:
         failed = []
         for name in reversed(written):
@@ -364,6 +408,8 @@ def apply(root, journal, before, changes, verify):
                 folder.rmdir()
             except OSError:
                 pass
+        if (journal/"migration.json").is_file():
+            raise Problem("核实迁移登记、工作树与安装锁，保留原分支及事务记录 "+str(journal), 6) from exc
         if failed:
             raise Problem("Review Git devflow-active backups for " + ", ".join(failed), 6)
         shutil.rmtree(journal)
@@ -406,6 +452,16 @@ HISTORICAL = {
 }
 
 
+def workspace_protocol(blobs):
+    markers = [re.findall(rb'^WORKSPACE_PROTOCOL\s*=\s*"([^"]+)"\s*$', blobs[name], re.M)
+               for name in ("scripts/devflow.py", "scripts/installer.py")]
+    if not any(markers):
+        return None
+    if markers != [[WORKSPACE_PROTOCOL.encode()]] * 2:
+        raise Problem("工作区协议声明不一致或不受支持，请核对启动器及安装版本。", 3)
+    return WORKSPACE_PROTOCOL
+
+
 def target_profile(blobs):
     """Match both protocol markers without executing the fetched scripts."""
     checker = blobs["scripts/devflow.py"]
@@ -436,6 +492,10 @@ def verify_protocol(root, lock):
         for name in sorted(RELEASE_MODULES):
             if name not in entries or not matches(name, read(root, name), entries[name]):
                 raise Problem(f"请用新版独立启动器修复发布模块 {name}。", 3)
+    if workspace_protocol(scripts):
+        for name in sorted(WORKSPACE_MODULES):
+            if name not in entries or not matches(name, read(root, name), entries[name]):
+                raise Problem(f"请用新版独立启动器修复工作区模块 {name}。", 3)
     if protocol != identity(lock)["profile"]:
         raise Problem("安装协议与锁文件不符，请使用新版独立启动器核实并修复。", 3)
 
@@ -465,18 +525,22 @@ def change_path(master, key):
     return folder
 
 
-def inventory(root, master, flow):
-    """Read both sides of existing bindings. Pending transactions are not pins."""
+def inventory(root, master, flow, errors=None):
+    """Union the specification and target views so neither side can hide an orphan."""
     iso = flow.isolation_module()
     store = root/git(root, "rev-parse", "--git-common-dir").decode().strip()/"devflow-isolation"
     result = {}
+    problems = {} if errors is None else errors
     def add(parent, key):
-        folder = change_path(parent, key)
-        if key in result and result[key] != folder:
-            raise Problem(f"Ambiguous change {key}. Verify --change-root", 3)
-        result[key] = folder
+        try:
+            folder = change_path(parent, key)
+            if key in result and result[key] != folder:
+                raise Problem(f"Ambiguous change {key}. Verify --change-root", 3)
+            result[key] = folder
+        except Problem as exc:
+            problems[key] = str(exc)
 
-    for parent in {root, master}:
+    for parent in sorted({root, master}):
         directory = parent/"openspec/changes"
         if directory.is_dir():
             for child in sorted(directory.iterdir()):
@@ -485,25 +549,71 @@ def inventory(root, master, flow):
     if store.is_symlink():
         raise Problem("Linked devflow-isolation index", 3)
     for file in sorted(store.glob("*")):
+        key = file.stem
         if file.suffix == ".pending":
-            raise Problem(f"Unfinished {file.name}. Reconcile isolation transaction", 3)
+            problems[key] = f"Unfinished {file.name}. Reconcile isolation transaction"
         if file.suffix != ".json":
             continue
         try:
             binding = iso.load(file)
             folder = Path(binding["changeRoot"])
-            key = file.stem
+            if folder.parents[2] not in {root, master}:
+                raise Problem(f"Specify original --change-root for {key}", 3)
             add(folder.parents[2], key)
             if result[key] != folder or binding["common"] != str(store.parent.resolve()):
                 raise ValueError()
-            record = iso.load(folder/"isolation.json")["repos"][binding["repo"]]
             if Path(binding["path"]) == root:
                 raise Problem("请从主工作树升级，保留已绑定工作区的版本。", 3)
-            if record["history"][-1] != binding or not Path(binding["path"]).is_dir():
-                raise ValueError()
-        except (KeyError, TypeError, ValueError, IndexError, iso.Blocked) as exc:
-            raise Problem(f"Reconcile binding {file.name} with the specification repository", 3) from exc
+        except Problem as exc:
+            problems[key] = str(exc)
+        except (KeyError, TypeError, ValueError, IndexError, iso.Blocked, OSError):
+            problems[key] = f"Reconcile binding {file.name} with the specification repository"
+    if errors is None and problems:
+        raise Problem("; ".join(problems.values()), 3)
     return result
+
+
+def blocked_item(repo, key, reason):
+    return dict(change=key, repo=repo, generation=None, effective=None, risk="unknown",
+                workspace="pending" if "pending" in reason else "conflict",
+                disposition="blocked", basis=[reason], next="review",
+                progress=dict(state="unknown", head=None, reviewed=None, checkpoint=None,
+                              savedAt=None, staged=None, unstaged=None, untracked=None,
+                              uncovered=["unverified"]))
+
+
+def survey(root, master, flow, old, *, include=None, errors=None, manifests=None):
+    """Report every independent finding, including a failed key with no directory."""
+    problems, choices = dict(errors or {}), {}
+    folders = inventory(root, master, flow, problems)
+    iso = flow.isolation_module()
+    claims = {}
+    for key, folder in sorted(folders.items()):
+        if key in problems:
+            continue
+        try:
+            ws = iso.Workspace(argparse.Namespace(change=key, change_root=folder.parents[2]), root)
+            ws.flow = flow
+            ws.claims = claims
+            if ws.registered[0][0] != root:
+                raise Problem("请从主工作树升级，保留已绑定工作区的版本。", 3)
+            choice = _choose(ws, root, old, manifests)
+            if choice["item"]["progress"]["state"] == "pending":
+                raise Problem("先核对待完成的工作区恢复操作", 3)
+            choices[key] = choice
+        except (Problem, iso.Blocked, flow.Invalid, OSError, ValueError, KeyError, TypeError, IndexError,
+                flow.yaml.YAMLError) as exc:
+            problems[key] = str(exc) if isinstance(exc, (Problem, iso.Blocked)) else "核对原锁、绑定与最后一次选版"
+    messages = [f"{root.name}/{k}: {v}" for k,v in sorted(problems.items())]
+    if include is not None:
+        include["items"] = [c["item"] for c in choices.values()]
+        for key, reason in sorted(problems.items()):
+            include["items"].append(blocked_item(root.name, key, reason))
+        include["items"].sort(key=lambda x:x["change"])
+        include["blockers"].extend(messages)
+    if messages:
+        raise Problem("; ".join(messages), 3)
+    return folders, choices
 
 
 def evidence_state(folders):
@@ -516,9 +626,20 @@ def evidence_state(folders):
                 raise Problem(f"Linked evidence in {key}", 3)
             if p.is_file():
                 stat = p.stat()
-                files[str(p.relative_to(folder))] = (stat.st_ino, stat.st_mode, stat.st_size, stat.st_mtime_ns)
+                files[str(p.relative_to(folder))] = (stat.st_ino, stat.st_mode, stat.st_size, stat.st_mtime_ns,
+                                                      fingerprint(p.read_bytes()))
         result[key] = (folder, folder.stat().st_ino, files)
     return result
+
+
+def survey_digest(flow, folders, choices):
+    state = {k: (str(path), inode, files) for k,(path, inode, files) in evidence_state(folders).items()}
+    observed = {key: [choice["item"], choice.get("stamp")] for key,choice in choices.items()}
+    return flow.digest(state, observed)
+
+
+def input_digests(states):
+    return {key: value and (fingerprint(value[0]), value[1]) for key,value in states.items()}
 
 
 def release_state(common, flow, *, migrate=None, downgrade=False):
@@ -586,16 +707,24 @@ def retainable(name):
     return name in (RULES, "FLOW.md", "review-template.md", DEPS) or name.startswith(PREFIXES)
 
 
-def capture(root, old, raw, before, changes):
+def capture(root, old, raw, before, changes, origin, linked_pin):
     """One content-addressed copy per original installation, regardless of task count."""
+    if linked_pin:
+        _, paths = snapshot_files(origin, linked_pin)
+        for path in sorted(paths):
+            stage_material(root, path, read(origin, path)[0], before, changes)
+        return linked_pin
     info = identity(old)
     if not info["profile"]:
         raise Problem("Unknown original check implementation. Restore a supported version", 3)
-    visible = set(git(root, "ls-files", "-z", "--cached", "--others",
-                      "--exclude-standard").decode().split("\0"))
+    if isinstance(origin, CommittedInstall):
+        visible = set(origin.files)
+    else:
+        visible = set(git(origin, "ls-files", "-z", "--cached", "--others",
+                          "--exclude-standard").decode().split("\0"))
     files, payloads = {}, {}
     for name, entry in old["entries"].items():
-        state = read(root, name)
+        state = read(origin, name)
         if not matches(name, state, entry):
             raise Problem("Cannot retain modified or missing " + name, 3)
         data = section(state[0]) if name == RULES else state[0]
@@ -605,20 +734,25 @@ def capture(root, old, raw, before, changes):
     files[LOCK] = fingerprint(raw[0])
     # A later generation may already include older snapshots in its Git digest.
     for name in visible:
-        if name.startswith(VERSIONS) and (root/name).is_file():
-            files[name] = fingerprint(read(root, name)[0])
+        if name.startswith(VERSIONS) and (isinstance(origin, CommittedInstall) or (origin/name).is_file()):
+            files[name] = fingerprint(read(origin, name)[0])
     manifest = dict(**info, files=files, visible=sorted(visible.intersection(files)))
     encoded = json.dumps(manifest, sort_keys=True).encode()
     ref = fingerprint(encoded)
     payloads["manifest.json"] = encoded
     for name, data in payloads.items():
         path = VERSIONS + ref + "/" + name
-        state = before[path] = read(root, path)
-        if state is None:
-            changes[path] = data, 0o644
-        elif state[0] != data or state[1] & 0o111:
-            raise Problem("Snapshot conflict: " + path, 3)
+        stage_material(root, path, data, before, changes)
     return dict(**info, snapshot=ref)
+
+
+def stage_material(root, path, data, before, changes):
+    state = before[path] = read(root, path)
+    existing = changes.get(path, state)
+    if existing is None:
+        changes[path] = data, 0o644
+    elif existing[0] != data or existing[1] & 0o111:
+        raise Problem("Snapshot conflict: " + path, 3)
 
 
 def snapshot_files(root, pin, repairs=None):
@@ -651,17 +785,23 @@ def snapshot_files(root, pin, repairs=None):
     return manifest, paths
 
 
-def verified(root, lock, repairs=None):
+def verified(root, lock, repairs=None, errors=None):
     snapshots, paths = {}, set()
-    history = [entry["previous"] for entry in lock.get("migrations", [])]
-    for pin in list(lock.get("retained", {}).values()) + history:
+    history = [(entry["key"], entry["previous"]) for entry in lock.get("migrations", [])]
+    for token, pin in list(lock.get("retained", {}).items()) + history:
         ref = pin["snapshot"]
-        if ref not in snapshots:
-            manifest, members = snapshot_files(root, pin, repairs)
-            snapshots[ref] = manifest
-            paths.update(members)
-        elif any(snapshots[ref][k] != pin[k] for k in ("commit", "release", "profile")):
-            raise Problem("Conflicting retained versions", 3)
+        try:
+            if ref not in snapshots:
+                manifest, members = snapshot_files(root, pin, repairs)
+                snapshots[ref] = manifest
+                paths.update(members)
+            elif any(snapshots[ref][k] != pin[k] for k in ("commit", "release", "profile")):
+                raise Problem("Conflicting retained versions", 3)
+        except (Problem, OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            reason = str(exc) if isinstance(exc, Problem) else f"Restore verified snapshot {ref}"
+            if errors is None:
+                raise Problem(reason, 3) from exc
+            errors[token.split("/", 1)[1]] = reason
     return snapshots, paths
 
 
@@ -689,54 +829,191 @@ def restore_snapshots(location, repairs, before, changes, out):
         out["changes"][path] = "create"
 
 
-def linked_profile(root, master, key, lock, flow):
-    """A migrated branch can be based on a commit predating the installation upgrade."""
-    if lock:
-        verify_protocol(root, lock)
-    elif (root/DEPS).exists() or ((root/"scripts/devflow.py").is_file()
-                                and section((read(root, RULES) or (b"",))[0])):
-        raise Problem(f"已接入的项目缺少 {LOCK}，请先恢复原锁。", 3)
-    if not key or not (root/".git").is_file():
-        return root, lock
+def install_traces(root):
+    return (read(root, DEPS) is not None or
+            (read(root, "scripts/devflow.py") is not None and
+             section((read(root, RULES) or (b"",))[0]) is not None))
+
+
+def verify_files(root, lock):
+    verify_protocol(root, lock)
+    for name, entry in lock["entries"].items():
+        if not matches(name, read(root, name), entry):
+            raise Problem("Review changed managed file: "+name, 3)
+
+
+def source_commit(ws, ref, require_review):
+    """Validate a never-checked-out source using exactly the candidate diff bytes."""
+    iso = ws.iso
+    base = iso.object_id(ws.binding["base"])
+    head = iso.object_id(iso.git(ws.root, "show-ref", "--verify", "--hash", ref))
+    iso.git(ws.root, "merge-base", "--is-ancestor", base, head)
+    if require_review:
+        commits = set(iso.git(ws.root, "rev-list", base+".."+head).splitlines())
+        iso.ensure(commits and not iso.git(ws.root, "rev-list", "--merges", base+".."+head),
+                   "verify nonempty reviewed source without merges")
+        # Intersection with our own base..tip already excludes ancestors of our
+        # base. Cache each peer's base..tip independently within this pass only.
+        claims = getattr(ws, "claims", {})
+        for index in sorted(ws.store.glob("*.json")):
+            if index == ws.index:
+                continue
+            if index not in claims:
+                try:
+                    other = iso.load(index)
+                    iso.ensure(re.fullmatch("codex/[a-z0-9][a-z0-9-]*-[1-9][0-9]*", other["branch"]),
+                               f"verify branch in {index}")
+                    foreign = iso.git(ws.root, "rev-list", "refs/heads/"+other["branch"],
+                                      "--not", iso.object_id(other["base"]))
+                    claims[index] = set(foreign.splitlines())
+                except (iso.Blocked, ValueError, OSError, KeyError, TypeError):
+                    # During a full inventory the peer itself is a blocker.
+                    # Never let that hide independent, still usable evidence.
+                    if not hasattr(ws, "claims"):
+                        raise
+                    claims[index] = set()
+            iso.ensure(commits.isdisjoint(claims[index]), f"shared commits with {index}")
+        diff = iso.raw(ws.root, "diff", "--no-ext-diff", "--no-textconv", "--binary",
+                       "--full-index", base, head)
+        iso.ensure(diff, "empty reviewed source")
+        iso.reviewed(ws, dict(commit=head, digest=fingerprint(diff)))
+    return head
+
+
+def binding_source(ws, token, state, restore):
+    """No implicit installs. Compare the actual files with the verified business base."""
+    binding = ws.binding
+    path = Path(binding["path"])
+    ref = "refs/heads/"+binding["branch"]
+    if state == "missing":
+        head = source_commit(ws, ref, not restore)
+        origin = CommittedInstall(ws.registered[0][0], head)
+        directory = None
+    elif state == "ready":
+        origin = path
+        head = ws.iso.git(path, "rev-parse", "HEAD")
+        directory = ws.iso.directory_id(path)
+    else:
+        raise Problem("核对工作树登记、分支与路径占用 "+str(path), 3)
+    signature = [binding, state, head, directory]
+    if state == "ready" and hasattr(ws, "claims"):
+        signature.append(ws.iso.progress_module().observation_digest(ws))
+    original = read(origin, LOCK)
+    if "selection" in binding:
+        baseline = CommittedInstall(ws.registered[0][0], ws.iso.object_id(binding["base"]))
+        if read(baseline, LOCK) != original or (not original and install_traces(baseline)):
+            raise Problem("核对业务基线的框架锁及当前工作树 "+str(path), 3)
+    if not original:
+        if install_traces(origin):
+            raise Problem("请核对工作树安装并恢复 "+LOCK, 3)
+        return None, None, None, signature
+    local_lock = load_lock(original, ws.flow)
+    verify_files(origin, local_lock)
+    verified(origin, local_lock)
+    if "selection" in binding:
+        verify_files(baseline, local_lock)
+        verified(baseline, local_lock)
+    signature.append(fingerprint(original[0]))
+    pin = local_lock.get("retained", {}).get(token)
+    if pin and pin["repo"] != ws.repo:
+        raise Problem("Verify workspace snapshot repository", 3)
+    if not pin and any(k.endswith("/"+ws.key) for k in local_lock.get("retained", {})):
+        raise Problem("Verify workspace --change-root", 3)
+    return (origin, local_lock), pin or identity(local_lock), pin, signature
+
+
+def _choose(ws, primary, current, manifest, *, retry=False, restore=False):
+    if __package__:
+        from .profiles import choose
+    else:
+        from profiles import choose
+    master = ws.change.parents[2]
+    token = pin_key(master, ws.key)
+    selected = dict(home=primary, primary=primary, lock=current, binding=None, item=None,
+                    selection=None, view=resolve(primary, master, ws.key, current, manifest))
+    retained = current.get("retained", {}).get(token)
+    history = [row for row in current.get("migrations", []) if row["key"] == token]
+    if any(row["previous"]["repo"] != ws.repo for row in history):
+        raise Problem("Verify original migration repository", 3)
+    if retry and ws.intent.exists():
+        selected["selection"] = dict(identity(retained or current),
+                                     source="migration" if history else "retained" if retained else "default")
+        return selected
+    ws.read()
+    state = ws.observe()
+    original = linked = linked_pin = None
+    if ws.binding:
+        selected["binding"] = ws.binding
+        if ws.root not in (primary, Path(ws.binding["path"])):
+            raise Problem("核对需求工作树及 --change-root", 3)
+        original, linked, linked_pin, stamp = binding_source(ws, token, state, restore)
+        selected["stamp"] = stamp
+    elif ws.root != primary:
+        raise Problem("核对原工作树登记及 --change-root", 3)
+    version, basis, use_origin = choose(identity(current), retained, history, ws.binding, linked)
+    if version["profile"] == SHARED and ws.binding:
+        raise Problem("共享流程与现有工作树冲突，请核对迁移决定", 3)
+    if use_origin:
+        origin, local_lock = original
+        selected.update(original=original, linked_pin=linked_pin)
+        selected["needs_retention"] = version != identity(current)
+        if isinstance(origin, CommittedInstall):
+            if version != identity(current):
+                selected["unavailable"] = True
+        else:
+            selected.update(home=origin, lock=local_lock,
+                            view=resolve(origin, master, ws.key, local_lock, repo=ws.repo))
+    ws.effective = version
+    item = ws.item(state)
+    # Preserve the existing effective representation on both primary and linked
+    # worktrees. A linked checkout may already supply its original installation.
+    if retained and ws.root == primary:
+        item["effective"] = retained
+    item["basis"] = [basis] + (["reviewed"] if state == "missing" and not restore else [])
+    selected.update(item=item, selection=dict(version, source="default" if use_origin else basis))
+    return selected
+
+
+def select_profile(root, master, key, lock, flow, *, retry=False, restore=False):
+    """Resolve framework materials and binding without changing a worktree."""
+    primary = root
     iso = flow.isolation_module()
-    primary = iso.trees(root)[0][0]
-    if primary == root:
-        return root, lock
-    current = load_lock(read(primary, LOCK), flow)
+    if key and (root/".git").is_file():
+        primary = iso.trees(root)[0][0]
+    current = load_lock(read(primary, LOCK), flow) if primary != root else lock
     if not current:
-        if lock:
-            raise Problem(f"请先恢复主工作树的 {LOCK}。", 3)
-        return root, lock
+        if lock or install_traces(primary) or (primary != root and install_traces(root)):
+            raise Problem(f"已接入的项目缺少 {LOCK}，请先恢复原锁。", 3)
+        return dict(home=root, primary=primary, lock=None, view=None, item=None,
+                    selection=None, binding=None)
     verify_protocol(primary, current)
-    token = pin_key(master, key)
-    migrations = [row for row in current.get("migrations", []) if row["key"] == token]
-    if not migrations:
-        if token in current.get("retained", {}):
-            verified(primary, current)
-        expected = current.get("retained", {}).get(token, current)
-        active = lock and lock.get("retained", {}).get(token, lock)
-        if not active or identity(expected) != identity(active):
-            raise Problem(f"核对 {key} 原工作树版本及主仓保留记录。", 3)
-        return root, lock
+    if not key:
+        return dict(home=primary, primary=primary, lock=current, view=None, item=None,
+                    selection=None, binding=None)
+    change_path(master, key)
+    if primary != root:
+        journal = primary/git(primary, "rev-parse", "--git-path", "devflow-active").decode().strip()
+        if journal.exists():
+            raise Problem("Unfinished primary upgrade. Inspect devflow-active", 6)
     try:
-        ws = iso.Workspace(argparse.Namespace(change=key, change_root=master), root)
-        ws.read()
-        ws.verify()
-    except iso.Blocked as exc:
-        raise Problem("Verify migrated workspace and --change-root", 3) from exc
-    target = current["retained"].get(token, current)
-    if target["commit"] != migrations[-1]["to"]:
-        raise Problem("Verify migration history before resuming", 3)
-    journal = primary/git(primary, "rev-parse", "--git-path", "devflow-active").decode().strip()
-    if journal.exists():
-        raise Problem("Unfinished primary upgrade. Inspect devflow-active", 6)
-    for name, entry in current["entries"].items():
-        if not matches(name, read(primary, name), entry):
-            raise Problem("Check migrated framework: "+name, 3)
-    return primary, current
+        verify_files(primary, current)
+        args = argparse.Namespace(change=key, change_root=master)
+        ws = iso.Workspace(args, root)
+        ws.flow = flow
+        return _choose(ws, primary, current, None, retry=retry, restore=restore)
+    except (Problem, iso.Blocked, flow.Invalid, OSError, KeyError, ValueError, TypeError, IndexError, flow.yaml.YAMLError) as exc:
+        reason = str(exc) if isinstance(exc, (Problem, iso.Blocked)) else "核对工作树、版本与绑定"
+        problem = Problem(f"{key}: {reason}", 3)
+        problem.item = blocked_item(primary.name, key, reason)
+        raise problem from exc
 
 
-def resolve(root, master, key, lock):
+def linked_profile(root, master, key, lock, flow):
+    selected = select_profile(root, master, key, lock, flow)
+    return selected["home"], selected["lock"]
+
+
+def resolve(root, master, key, lock, material=None, repo=None):
     """Return a read-only view for one change, including digest reconstruction data."""
     folder = change_path(master, key)
     if not lock:
@@ -748,15 +1025,14 @@ def resolve(root, master, key, lock):
             raise Problem(f"Verify original --change-root for {key}", 3)
         return None
     pin = pins[token]
-    if pin["repo"] != root.name:
+    if pin["repo"] != (repo or root.name):
         raise Problem(f"Verify original repository for {key}", 3)
     if (folder.parent/"archive").is_dir() and any(
             p.name.endswith("-"+key) for p in (folder.parent/"archive").iterdir()):
         raise Problem(f"Verify reused change ID {key}", 3)
-    manifests, paths = verified(root, lock)
-    for name, entry in lock["entries"].items():
-        if not matches(name, read(root, name), entry):
-            raise Problem("Review changed managed file: "+name, 3)
+    manifests, paths = material or verified(root, lock)
+    if material is None:
+        verify_files(root, lock)
     return dict(pin=pin, prefix=VERSIONS+pin["snapshot"]+"/", manifest=manifests[pin["snapshot"]],
                 managed=set(lock["entries"]) | paths | {LOCK})
 
@@ -781,11 +1057,16 @@ def project_records(root, view, records):
     return records
 
 
-def protected_inputs(root, folders, lock, flow):
+def protected_inputs(root, folders, lock, flow, choices):
     """One Git scan per pass. Hash all inputs used by the legacy scope algorithm."""
     records = flow.file_records(root, None, check_types=False)
     fingerprints, results = {}, {}
     for key, folder in folders.items():
+        if choices[key]["binding"]:
+            # Bound approvals are based on immutable source and generation.
+            # Never project a different checkout's installation onto the primary.
+            results[key] = flow.digest(choices[key]["stamp"], choices[key]["selection"]["commit"])
+            continue
         view = resolve(root, folder.parents[2], key, lock)
         pin = view["pin"] if view else identity(lock)
         ref = pin.get("snapshot")
@@ -828,7 +1109,7 @@ def migration(args, root, master, raw, old, flow, journal, out):
             if args.path:
                 raise Problem("Already bound. Verify workspace status", 3)
         if args.path:
-            workspace.new_path(args.path)
+            workspace.new_path(args.path, persistent=True)
             iso.object_id(args.base)
             if iso.git(root, "rev-parse", "--verify", args.base+"^{commit}") != args.base:
                 raise Problem("Check migration base", 3)
@@ -846,10 +1127,21 @@ def migration(args, root, master, raw, old, flow, journal, out):
         if requires_tree and not args.path and (folder/"coding.md").exists():
             raise Problem("Review changes and supply --base and --path for isolated coding", 3)
         affected = ["prepare-release", "production"]
-        stages = flow.routed(root, args, old)["stages"]
+        route = flow.routed(root, args, old)
+        stages = route["stages"]
         current = flow.inspect(root)
+        def source_bytes(name):
+            path = Path(name)
+            if not path.is_absolute():
+                return flow.local(root, name).read_bytes()
+            for field in ("effectiveRoot", "projectRoot"):
+                if field in route:
+                    home = Path(route[field])
+                    if path.is_relative_to(home):
+                        return flow.local(home, str(path.relative_to(home))).read_bytes()
+            raise Problem("核对原版指引位置", 3)
         different = [stage for stage in stages if
-                     [flow.local(root, p).read_bytes() for p in stages[stage]["sources"]] !=
+                     [source_bytes(p) for p in stages[stage]["sources"]] !=
                      [flow.local(root, p).read_bytes() for p in current[stage]["sources"]]]
         out.update(change=key, previous=pin, to=old["commit"], toRelease=old.get("release"),
                    changedStages=different, review=affected, needsWorkspace=requires_tree,
@@ -885,6 +1177,10 @@ def migration(args, root, master, raw, old, flow, journal, out):
                 if releases != release_state(workspace.common, flow):
                     raise Problem("Plan expired", 3)
                 if args.path:
+                    args.selection = dict(identity(old), source="migration")
+                    iso.save(journal/"migration.json", dict(
+                        plan=plan_id, change=key, changeRoot=str(master), path=str(args.path),
+                        base=args.base, previous=fingerprint(raw[0]), proposed=fingerprint(data)))
                     out["workspace"] = workspace.create(args)
             apply(root, journal, {LOCK:raw}, {LOCK:(data,raw[1])}, verify)
             out["changes"][LOCK] = "update"
@@ -928,6 +1224,8 @@ def execute(args, out):
     old = load_lock(raw, flow)
     if old:
         out.update(source=old["source"] or "local", **{"from": old["commit"]})
+    elif args.command == "version" and args.change:
+        pass  # A linked checkout can predate the primary installation.
     elif args.command != "init" or args.locked:
         raise Problem("Missing lock. Run devflow init")
     if journal.exists():
@@ -938,14 +1236,19 @@ def execute(args, out):
     if args.command == "migrate":
         return migration(args, root, master, raw, old, flow, journal, out)
     if args.command == "version":
+        if args.change:
+            choice = select_profile(root, master, args.change, old, flow)
+            if not choice["lock"]:
+                raise Problem("Missing lock. Run devflow init")
+            out.update(item=choice["item"], effective=choice["item"]["effective"])
+            if choice["primary"] != root:
+                old = load_lock(read(choice["primary"], LOCK), flow)
+                out.update(source=old["source"] or "local", fromRelease=old.get("release"),
+                           **{"from": old["commit"]})
         out.update(version=old["version"], commit=old["commit"], release=old.get("release"),
                    launcher=launcher_version(flow))
         out["retained"] = {k:v["commit"] for k,v in old.get("retained", {}).items()
                            if k.startswith(master.name+"/") and (master/"openspec/changes"/k.split("/")[1]).is_dir()}
-        if args.change:
-            home, selected = linked_profile(root, master, args.change, old, flow)
-            view = resolve(home, master, args.change, selected)
-            out["effective"] = view["pin"] if view else identity(selected)
         return
     if args.command == "doctor":
         try:
@@ -964,6 +1267,11 @@ def execute(args, out):
         return
     if root == Path(__file__).resolve().parents[1] and not old:
         raise Problem("Choose a business repository")
+    if flow.isolation_module().trees(root)[0][0] != root:
+        raise Problem("请从主工作树升级，保留已绑定工作区的版本。", 3)
+    expected = getattr(args, "expect_plan", None)
+    if expected is not None and (args.dry_run or not re.fullmatch(r"[0-9a-f]{64}", expected)):
+        raise Problem("Use --expect-plan with a full digest when applying an update")
     location, label = source(args.source or (old or {}).get("source") or OFFICIAL)
     if label == "local" and Path(location) == root:
         raise Problem("Source equals destination")
@@ -976,24 +1284,31 @@ def execute(args, out):
     release = (old.get("release") if old and old["commit"] == commit else
                published_name(root, location, commit, args.version, out))
     out["toRelease"] = release
-    repairs = {}
+    repairs, problems = {}, {}
+    manifests = None
     if old:
-        verified(root, old, repairs if args.locked else None)
+        manifests = verified(root, old, repairs if args.locked else None, problems)
         for token, pin in old.get("retained", {}).items():
             alias = token.split("/")[0]
             if alias not in (root.name, master.name):
-                raise Problem(f"Specify original --change-root for {alias}", 3)
+                problems[token.split("/")[1]] = f"Specify original --change-root for {alias}"
             if pin["repo"] != root.name:
-                raise Problem("Verify original repository: "+pin["repo"], 3)
+                problems[token.split("/")[1]] = "Verify original repository: "+pin["repo"]
     try:
         common = (root/git(root, "rev-parse", "--git-common-dir").decode().strip()).resolve()
         releases = release_state(common, flow, downgrade=target_profile(blobs) != CURRENT)
-        folders = inventory(root, master, flow) if old else {}
-        initial = evidence_state(folders)
+        folders, choices = survey(root, master, flow, old, include=out,
+                                  errors=problems, manifests=manifests) if old else ({}, {})
+        if old and old["commit"] != commit and not workspace_protocol(blobs) and any(
+                c["binding"] and (c["binding"].get("selection") or c["item"]["workspace"] != "ready"
+                                  or c["selection"]["commit"] != old["commit"]) for c in choices.values()):
+            raise Problem("Target cannot preserve active worktree selections. Keep the current version", 3)
+        initial = survey_digest(flow, folders, choices)
     except Problem as exc:
-        out["blockers"].append(str(exc))
+        if not out["blockers"]:
+            out["blockers"].append(str(exc))
         raise
-    before, changes = plan(root, old, raw, commit, blobs, label, args.locked, flow, out, folders, release)
+    before, changes = plan(root, old, raw, commit, blobs, label, args.locked, flow, out, folders, release, choices)
     restore_snapshots(location, repairs, before, changes, out)
 
     def staged():
@@ -1002,22 +1317,37 @@ def execute(args, out):
     out["conflicts"].extend(sorted(pending))
     if pending or (out["conflicts"] and not args.locked) or out["blockers"]:
         raise Problem("请先核对受管文件冲突和暂存区。", 3)
+    out["plan"] = flow.digest(str(root), str(master), location, commit, release, args.locked,
+                              initial, releases, input_digests(before), input_digests(changes), sorted(staged()))
+    if expected and expected != out["plan"]:
+        raise Problem("Plan expired", 3)
     if not args.dry_run and changes:
         compare = old and commit != old["commit"] and folders
+
+        def recheck():
+            if old:
+                current = survey(root, master, flow, old, manifests=manifests)
+                if survey_digest(flow, *current) != initial:
+                    raise Problem("Plan expired", 3)
+            if staged().intersection(changes) or releases != release_state(common, flow):
+                raise Problem("Concurrent change. Repeat --dry-run", 3)
+
         def verify():
-            if (old and evidence_state(inventory(root, master, flow)) != initial) or staged().intersection(changes):
-                raise Problem("Plan expired", 3)
             validate(root, flow)
             if LOCK in changes:
                 proposed = load_lock(changes[LOCK], flow)
-                verified(root, proposed)
-                if compare and protected_inputs(root, folders, proposed, flow) != inputs:
+                proposed_material = verified(root, proposed)
+                if compare:
+                    verify_files(root, proposed)
+                    _, effective = survey(root, master, flow, proposed, manifests=proposed_material)
+                    if any(identity(choice["selection"]) != identity(effective[k]["selection"])
+                           for k, choice in choices.items()):
+                        raise Problem("Retained version changed. Review installation", 3)
+                if compare and protected_inputs(root, folders, proposed, flow, choices) != inputs:
                     raise Problem("Approval inputs changed. Review project files", 3)
             elif repairs:
                 verified(root, old)
-            if (old and evidence_state(inventory(root, master, flow)) != initial
-                    or releases != release_state(common, flow)):
-                raise Problem("Concurrent change. Repeat --dry-run", 3)
+            recheck()
         iso = flow.isolation_module()
         try:
             with ExitStack() as locks:
@@ -1028,10 +1358,8 @@ def execute(args, out):
                 lock_targets(locks, iso, common, releases)
                 for folder in sorted(folders.values()):
                     locks.enter_context(iso.lock(folder))
-                if (old and evidence_state(inventory(root, master, flow)) != initial
-                        or releases != release_state(common, flow)):
-                    raise Problem("Plan expired", 3)
-                inputs = protected_inputs(root, folders, old, flow) if compare else None
+                recheck()
+                inputs = protected_inputs(root, folders, old, flow, choices) if compare else None
                 apply(root, journal, before, changes, verify)
         except iso.Blocked as exc:
             raise Problem("Workspace busy. Retry later", 3) from exc
@@ -1100,6 +1428,52 @@ def release_summary(out, verbose):
                            ("memberScopes","逐项审批范围")):
             if out.get(key):
                 lines.append(f"{label}    " + json.dumps(out[key], ensure_ascii=False))
+    return lines
+
+
+def workspace_summary(out, verbose):
+    records = out.get("items") or []
+    lines = []
+    if records:
+        statuses = [r["disposition"] for r in records]
+        lines.append("逐项核对    保留 %d，待恢复 %d，阻塞 %d" %
+                     tuple(statuses.count(k) for k in ("retain","restore","blocked")))
+        if any(r.get("risk") == "recyclable" for r in records):
+            lines.append("存在可能被清理的工作树，请核对进度并按需保护。")
+    item = out.get("item")
+    if item:
+        records = [item]
+    for record in records if item or verbose else []:
+        workspace = record["workspace"]
+        state = {"ready":"可用", "missing":"目录缺失", "unbound":"未绑定",
+                 "conflict":"归属冲突", "pending":"待核对"}[workspace]
+        risk = {"recyclable":"可能再次清理", "persistent":"持久位置",
+                "unknown":"位置风险未知", "none":"无工作树"}[record["risk"]]
+        progress = record["progress"]
+        lines.append(f"{record['repo']}/{record['change']}    {state}，{risk}，进度 {progress['state']}")
+        if progress.get("head"):
+            for label, key in (("评审","reviewed"), ("当前","head"), ("上次保护","checkpoint")):
+                value = progress.get(key)
+                if value:
+                    lines.append(f"{label}    " + (value if verbose else value[:12]))
+            lines.append("已暂存 %d，未暂存 %d，未跟踪 %d" %
+                         tuple(progress[k] for k in ("staged", "unstaged", "untracked")))
+        if progress.get("savedAt"):
+            lines.append("保护时间    " + progress["savedAt"])
+        if progress.get("uncovered"):
+            lines.append("未覆盖    " + "、".join(progress["uncovered"]))
+        if verbose:
+            lines.append("版本    " + (record.get("effective") or {}).get("commit","未核实"))
+            lines.append("依据    " + ("、".join(record["basis"]) or "待核实"))
+        lines.append("下一步    "+record["next"])
+    if out.get("gap"):
+        lines.append("进度待核实    "+out["gap"])
+    if out.get("event") and verbose:
+        lines.append("恢复事件    "+out["event"])
+    if out.get("runs") and verbose:
+        for run in out["runs"]:
+            reason = "可再生成" if run["eligible"] else "保留 " + "、".join(run["reasons"])
+            lines.append(f"{run['purpose']} {run['id']}    {reason}")
     return lines
 
 
@@ -1184,9 +1558,18 @@ def human(command, out, code, verbose):
     elif command == "release":
         lines.append("DevFlow 整版交付")
     else:
-        lines.append("DevFlow 阶段指引" if command == "inspect" else
-                     f"DevFlow {heading}"+("完成" if command in ("workspace","candidate") else "通过"))
+        if command == "workspace" and out.get("dryRun"):
+            lines.append("DevFlow 工作区恢复预演，未写入")
+            lines.append(f"可恢复文件    {out.get('covered', 0)}")
+            if out.get("uncovered"):
+                lines.append("未核实范围    " + "、".join(out["uncovered"]))
+            if out.get("plan"):
+                lines.append("核对后执行    --apply " + out["plan"])
+        else:
+            lines.append("DevFlow 阶段指引" if command == "inspect" else
+                         f"DevFlow {heading}"+("完成" if command in ("workspace","candidate") else "通过"))
         if command == "inspect":
+            lines.extend(out.get("diagnostics", []))
             for stage, data in out["stages"].items():
                 sources = data["sources"]
                 if not verbose:
@@ -1199,6 +1582,7 @@ def human(command, out, code, verbose):
                 lines.append(f"{label}    {out[key]}")
         if command == "candidate" and "diff" in out and not verbose:
             lines.append("使用 --verbose 查看完整差异后再复核来源。")
+    lines.extend(workspace_summary(out, verbose))
     if command == "release" or (command == "check" and ("memberScopes" in out or "next" in out)):
         lines.extend(release_summary(out, verbose))
     if out.get("effective"):
@@ -1288,6 +1672,7 @@ def main():
             cmd.add_argument("--change")
         if name in ("init", "update"):
             cmd.add_argument("--source")
+            cmd.add_argument("--expect-plan", help="执行前核实同一预演的计划摘要")
             cmd.add_argument("--dry-run", action="store_true")
             group = cmd.add_mutually_exclusive_group()
             group.add_argument("--version")
@@ -1300,6 +1685,8 @@ def main():
         execute(args, out)
     except Problem as exc:
         code = exc.code
+        if hasattr(exc, "item"):
+            out["item"] = exc.item
         if code == 5 or getattr(exc, "restored", False):
             out["recovery"] = "restored"
         if code == 6:

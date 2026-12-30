@@ -6,7 +6,18 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
+from functools import lru_cache
+
+
+@lru_cache(maxsize=1)
+def progress_module():
+    if __package__ or "scripts.devflow" in sys.modules:
+        from scripts import progress
+    else:
+        import progress
+    return progress
 
 
 class Blocked(Exception):
@@ -114,13 +125,57 @@ def destination(path, registered):
     return path
 
 
+def path_risk(path):
+    """Check resolved ancestors, including platform aliases on case-insensitive disks."""
+    if not path.is_absolute() or ".." in path.parts or path != path.resolve():
+        return "unknown"
+    roots = [Path.home()/".codex/worktrees", Path(tempfile.gettempdir()),
+             Path("/tmp"), Path("/var/tmp")]
+    if os.getenv("CODEX_HOME"):
+        roots.append(Path(os.environ["CODEX_HOME"])/"worktrees")
+    roots.extend(Path(os.environ[k]) for k in ("TEMP", "TMP", "TMPDIR") if os.getenv(k))
+    extra = os.getenv("DEVFLOW_RECYCLE_ROOTS")
+    if extra:
+        roots.extend(Path(p) for p in extra.split(os.pathsep))
+    for base in roots:
+        if not base.is_absolute():
+            return "unknown"
+        resolved = base.resolve()
+        if resolved == path or resolved in path.parents or path in resolved.parents:
+            return "recyclable"
+        if resolved.exists() and any(p.exists() and p.samefile(resolved)
+                                     for p in (path, *path.parents)):
+            return "recyclable"
+    return "persistent"
+
+
+def directory_id(path):
+    info = path.lstat()
+    return info.st_dev, info.st_ino
+
+
+def inside_repository(path):
+    for folder in (path, *path.parents):
+        dot = folder/".git"
+        if dot.is_symlink() or dot.exists():
+            return True
+        if (folder/"HEAD").is_file() and (folder/"objects").is_dir() and (folder/"refs").is_dir():
+            return True
+    return False
+
+
 class Workspace:
-    def __init__(self, args, root):
+    path_risk = staticmethod(path_risk)
+
+    def __init__(self, args, root, *, archived=None):
+        self.iso = sys.modules[__name__]
+        self.effective = getattr(args, "effective", None)
+        self.binding = None
         key = args.change
         if not re.fullmatch("[a-z0-9][a-z0-9-]*", key or ""):
             raise ValueError("invalid change")
         self.key, self.root = key, root
-        self.change = (args.change_root or root).resolve() / "openspec/changes" / key
+        self.change = archived or (args.change_root or root).resolve() / "openspec/changes" / key
         ensure(self.change.resolve() == self.change and self.change.is_dir(),
                f"{self.change}: specify original --change-root")
         ensure(Path(git(root, "rev-parse", "--show-toplevel")) == root, "use worktree root")
@@ -157,7 +212,43 @@ class Workspace:
                    self.binding["changeRoot"] == str(self.change) and
                    self.binding["generation"] == len(history), f"{self.file}: binding mismatch")
 
-    def verify(self, primary=False):
+    def refresh(self):
+        self.registered = trees(self.root)
+        self.read()
+
+    def observe(self):
+        if self.intent.exists():
+            return "pending"
+        if not self.binding:
+            return "unbound"
+        path = Path(self.binding["path"])
+        branch = "refs/heads/"+self.binding["branch"]
+        if path.resolve() != path or not path.is_absolute():
+            return "conflict"
+        if not path.exists() and not any(p == path or ref == branch for p, ref in self.registered):
+            return "missing"
+        try:
+            self.verify(primary=True, guard=False)
+        except (Blocked, OSError):
+            return "conflict"
+        return "ready"
+
+    def item(self, state=None):
+        state = state or self.observe()
+        b = self.binding or {}
+        risk = self.path_risk(Path(b["path"])) if b.get("path") else "none"
+        progress = progress_module().observe(self) if state in ("ready","missing","unbound") else dict(
+            state="unknown", head=None, reviewed=None, savedAt=None, checkpoint=None,
+            staged=None, unstaged=None, untracked=None, uncovered=["unverified"])
+        blocked = state in ("conflict","pending")
+        return dict(change=self.key, repo=self.repo, generation=b.get("generation"),
+                    workspace=state, progress=progress, effective=self.effective,
+                    risk=risk, basis=[], disposition="blocked" if blocked else
+                    "restore" if state=="missing" else "retain",
+                    next="review" if blocked else "restore" if state=="missing" else
+                    "acknowledge" if progress["state"]=="pending" else "start" if not b else "inspect")
+
+    def verify(self, primary=False, guard=True):
         b = self.binding
         ensure(b, f"{self.key}: no binding, verify original workspace")
         path = Path(b["path"])
@@ -171,15 +262,54 @@ class Workspace:
                and git(path, "symbolic-ref", "HEAD") == ref and
                git(path, "rev-parse", "--show-toplevel") == str(path), f"{path}: wrong repository")
         git(path, "merge-base", "--is-ancestor", object_id(b["base"]), "HEAD")
+        if guard:
+            progress_module().guard(self)
         return b
+
+    def handoff_pending(self):
+        b = self.binding or {}
+        if not b.get("handoff"):
+            return False
+        path = Path(b["path"])
+        if not path.is_dir():
+            return True
+        head = git(path, "rev-parse", "HEAD")
+        diff = raw(path, "diff", "--no-ext-diff", "--no-textconv", "--binary",
+                   "--full-index", b["base"], head)
+        prefix = (f"reviewed {self.repo} {b['generation']} {head} {sha(diff)} "
+                  f"handoff {b['handoff']} ")
+        review = self.change/"review.md"
+        return not (diff and review.is_file() and not review.is_symlink() and
+                    any(line.startswith(prefix) and line[len(prefix):].strip()
+                        for line in review.read_text().splitlines()))
+
+    def require_handoff(self):
+        ensure(not self.handoff_pending(), "verify untransferred edits in the previous workspace")
+
+    def observe_identity(self):
+        self.verify(primary=True)
+        path = Path(self.binding["path"])
+        return (dict(self.binding), directory_id(path), git(path, "rev-parse", "HEAD"))
+
+    def recheck(self, identity):
+        self.refresh()
+        ensure(self.observe_identity() == identity, "worktree or HEAD changed during operation")
+
+    def default_path(self, generation):
+        token = sha(json.dumps([str(self.change), str(self.common), self.key, generation]).encode())
+        return Path.home()/".devflow/worktrees"/token[:24]/self.repo
 
     def create(self, args):
         base = object_id(args.base)
+        if not args.path:
+            generation = args.generation + 1 if args.action == "replace" and args.generation else 1
+            args.path = self.default_path(generation)
         if args.action == "replace":
             ensure(self.binding and args.reason and args.reason.strip() and
                    args.reason in (self.change/"review.md").read_text(), "record migration decision")
             if args.generation == self.binding["generation"]:
                 self.verify(primary=True)
+                self.require_handoff()
                 return self.add(args, base)
             ensure(args.generation == self.binding["generation"]-1 and
                    self.binding.get("reason") == args.reason, "stale generation")
@@ -189,7 +319,7 @@ class Workspace:
             return self.verify(primary=True)
         return self.add(args, base)
 
-    def new_path(self, requested):
+    def new_path(self, requested, persistent=False):
         reserved = list(self.registered)
         reserved.append((self.change.parents[2], None))
         for index in self.store.glob("*.json"):
@@ -199,26 +329,133 @@ class Workspace:
             ensure(data, f"{file}: finish archive release or restore evidence")
             record = data["repos"][self.repo]
             ensure(record["history"][-1] == b, f"reconcile {index}")
-            reserved.extend((Path(run["path"]), None) for run in record["exports"])
-        return destination(requested, reserved)
+            reserved.extend((Path(run["path"]), None)
+                            for run in record["exports"] + record["history"])
+        for pattern in ("devflow-runs/*.json", "devflow-releases/*/plans/*.json",
+                        "devflow-releases/*/runs/*.json"):
+            for file in self.common.glob(pattern):
+                ensure(file.resolve() == file, "verify runtime records")
+                reserved.append((Path(load(file)["path"]), None))
+        path = destination(requested, reserved)
+        if persistent:
+            ensure(path_risk(path) == "persistent" and not inside_repository(path),
+                   f"{path}: choose a persistent directory outside repositories and cleanup roots")
+        return path
 
     def add(self, args, base):
-        path = self.new_path(args.path)
+        ensure(self.root == self.registered[0][0], "create worktrees from the primary root")
+        path = self.new_path(args.path, persistent=True)
         ensure(git(self.root, "rev-parse", "--verify", base+"^{commit}") == base, "invalid base")
         generation = len(self.record["history"])+1
         branch = f"codex/{self.key}-{generation}"
         ensure(not git(self.root, "branch", "--list", branch), f"branch occupied: {branch}")
         binding = dict(repo=self.repo, change=self.key, generation=generation, base=base,
                        path=str(path), branch=branch, common=str(self.common), changeRoot=str(self.change))
+        if getattr(args, "selection", None):
+            binding["selection"] = args.selection
         if args.action == "replace":
             binding["reason"] = args.reason
-        save(self.intent, binding)
+        transfer = source = None
+        if self.binding:
+            observed = progress_module().observe(self)
+            source = progress_module().observation_digest(self)
+            if observed["state"] == "protected" and observed["head"] == base:
+                transfer = observed["checkpoint"]
+            elif observed["state"] != "clean":
+                # A new checkout cannot prove transfer of a dirty index or working files.
+                binding["handoff"] = digest_record([self.binding, source])
+        original = self.old
+        expected = json.loads(json.dumps(self.data))
+        expected["repos"][self.repo]["history"].append(binding)
+        intent = dict(version=2, binding=binding, previous=self.pointer, action=args.action,
+                      before=digest_record(original), after=digest_record(expected),
+                      transfer=transfer, source=source, identity=None)
+        save(self.intent, intent)
+        ensure(path_risk(path) == "persistent" and not path.exists(),
+               "workspace location changed before creation")
         git(self.root, "worktree", "add", "-b", branch, str(path), base)
-        self.record["history"].append(binding)
-        save(self.file, self.data, self.old)
-        save(self.index, binding, self.pointer)
+        created = dict(intent, identity=list(directory_id(path)))
+        save(self.intent, created, intent)
+        return self.resume_create(args)
+
+    def resume_create(self, args):
+        """Finish only the original creation. No new branch or destructive repair on retry."""
+        op = load(self.intent)
+        ensure(op and op.get("version") == 2 and op.get("identity") and
+               op.get("action") == args.action, "inspect the interrupted workspace transaction")
+        binding, old = op["binding"], op["previous"]
+        path, gen = Path(binding["path"]), binding["generation"]
+        ensure(self.root == self.registered[0][0] and self.change == Path(binding["changeRoot"])
+               and binding["common"] == str(self.common) and binding["repo"] == self.repo
+               and binding["change"] == self.key and binding["branch"] == f"codex/{self.key}-{gen}"
+               and binding["base"] == object_id(args.base)
+               and path == (args.path or self.default_path(gen))
+               and binding.get("selection") == getattr(args, "selection", None)
+               and path_risk(path) == "persistent" and path.is_dir()
+               and op["identity"] == list(directory_id(path)), "verify original create request and directory")
+        if args.action == "replace":
+            ensure(old and gen == old["generation"] + 1 and args.generation == gen-1
+                   and args.reason == binding["reason"] and args.reason in (self.change/"review.md").read_text(),
+                   "verify previous generation and replacement decision")
+        else:
+            ensure(gen == 1 and old is None, "verify first generation")
+        self.registered = trees(self.root)
+        current = load(self.file)
+        pointer = load(self.index)
+        ensure(digest_record(current) in (op["before"], op["after"]) and pointer in (old, binding),
+               "workspace evidence changed, reconcile the original operation")
+        self.binding = binding
+        self.verify(primary=True, guard=False)
+        ensure(git(path, "rev-parse", "HEAD") == binding["base"], "creation HEAD changed")
+        if old:
+            self.binding = old
+            self.verify(primary=True)
+            ensure(progress_module().observation_digest(self) == op["source"],
+                   "original progress changed, verify transfer")
+            if op["transfer"]:
+                ensure(progress_module().observe(self)["checkpoint"] == op["transfer"],
+                       "progress selection changed")
+            self.binding = binding
+        if op["transfer"]:
+            progress_module().handoff(self, old)
+        ensure(path_risk(path) == "persistent" and list(directory_id(path)) == op["identity"],
+               "verify retention at the final location")
+        if digest_record(current) == op["before"]:
+            after = json.loads(json.dumps(current)) if current else dict(version=1, change=self.key, repos={})
+            record = after["repos"].setdefault(self.repo, dict(history=[], exports=[], attempts=[]))
+            record["history"].append(binding)
+            ensure(digest_record(after) == op["after"], "verify planned history")
+            save(self.file, after, current)
+        if pointer != binding:
+            save(self.index, binding, old)
+        ensure(load(self.index) == binding and digest_record(load(self.file)) == op["after"]
+               and load(self.intent) == op, "verify completed registration")
         self.intent.unlink()
         return binding
+
+
+def digest_record(data):
+    return sha(json.dumps(data, sort_keys=True).encode())
+
+
+def _status(ws):
+    try:
+        ws.refresh()
+    except Blocked as exc:
+        return dict(allowed=False, missing=[str(exc)],
+                    item=ws.item("pending" if ws.intent.exists() else "conflict"))
+    item = ws.item()
+    result = dict(ws.binding or {}, item=item, runs=run_status(ws))
+    try:
+        result.update(progress_module().status_details(ws))
+        ws.verify(primary=True)
+        if ws.handoff_pending():
+            item["next"] = "verify-handoff"
+            item["progress"]["state"] = "pending"
+            item["progress"]["uncovered"].append("previous-generation")
+    except Blocked as exc:
+        result.update(allowed=False, missing=[str(exc)])
+    return result
 
 
 def execute(args, root):
@@ -226,14 +463,28 @@ def execute(args, root):
         return release(args, root)
     ws = Workspace(args, root)
     if args.command == "workspace" and args.action == "status":
-        ws.read()
-        return ws.verify(primary=True)
+        return _status(ws)
+    if args.command == "workspace" and args.action in ("protect", "restore", "acknowledge"):
+        ensure(ws.store.is_dir(), "verify workspace binding")
+        with lock(ws.common), lock(ws.store), lock(ws.change):
+            ws.refresh()
+            ensure(ws.binding and ws.binding["generation"] == args.generation,
+                   "verify current workspace generation")
+            return progress_module().execute(ws, args)
     if args.command == "workspace" and args.action in ("start", "replace"):
-        ws.store.mkdir(exist_ok=True)
-        with lock(ws.store), lock(ws.change):
-            ws.registered = trees(root)
-            ws.read()
-            return ws.create(args)
+        ensure(root == ws.registered[0][0], "create worktrees from the primary root")
+        if (args.action == "start" and (args.generation is not None or args.reason is not None)
+                or args.action == "replace" and not args.generation):
+            raise ValueError("verify workspace creation options")
+        with lock(ws.common):
+            ws.store.mkdir(exist_ok=True)
+            with lock(ws.store), lock(ws.change):
+                if ws.intent.exists():
+                    ws.resume_create(args)
+                else:
+                    ws.refresh()
+                    ws.create(args)
+                return _status(ws)
     if args.command == "candidate":
         ws.read()
         c = candidate(ws)
@@ -274,13 +525,14 @@ def candidate(ws):
 
 
 def reviewed(ws, c):
+    ws.require_handoff()
     token = f"reviewed {ws.repo} {ws.binding['generation']} {c['commit']} {c['digest']} "
     ensure(any(line.startswith(token) and line[len(token):].strip()
                for line in (ws.change/"review.md").read_text().splitlines()),
            "record source review: "+token+"<basis>")
 
 
-def extract(root, tree, path):
+def tree_entries(root, tree):
     entries = []
     for row in raw(root, "ls-tree", "-rz", tree).split(b"\0"):
         if not row:
@@ -292,6 +544,70 @@ def extract(root, tree, path):
                and not any(x.casefold() in (".git", "..") for x in relative.parts),
                f"unsupported tree entry: {relative}")
         entries.append((relative, mode, oid))
+    return entries
+
+
+def matches_export(root, tree, path):
+    """Recheck raw bytes and executable bits without filters or index writes."""
+    try:
+        if not path.is_dir() or path.resolve() != path:
+            return False
+        remaining = {p.relative_to(path) for p in path.rglob("*")
+                     if p.is_symlink() or not p.is_dir()}
+        for relative, mode, oid in tree_entries(root, tree):
+            p = path/relative
+            if (relative not in remaining or p.resolve() != p or not p.is_file() or
+                    bool(p.stat().st_mode & 0o111) != (mode == b"100755")):
+                return False
+            h = hashlib.new("sha1" if len(oid) == 40 else "sha256")
+            h.update(f"blob {p.stat().st_size}\0".encode())
+            with p.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024*1024), b""):
+                    h.update(chunk)
+            if h.hexdigest().encode() != oid:
+                return False
+            remaining.remove(relative)
+        return not remaining
+    except (OSError, Blocked, ValueError):
+        return False
+
+
+def reserve_run(ws, path, purpose, commit, tree):
+    directory = ws.common/"devflow-runs"
+    ensure(directory.resolve() == directory, "verify run storage")
+    directory.mkdir(exist_ok=True)
+    file = directory/(sha(os.fsencode(path))+".json")
+    save(file, dict(change=ws.key, repo=ws.repo, path=str(path), purpose=purpose,
+                    commit=commit, tree=tree, complete=False))
+    return file
+
+
+def finish_run(file):
+    record = load(file)
+    save(file, dict(record, complete=True), record)
+
+
+def run_status(ws):
+    runs = []
+    for file in sorted((ws.common/"devflow-runs").glob("*.json")):
+        ensure(file.resolve() == file, "verify run storage")
+        row = load(file)
+        if row.get("releaseId") or row["change"] != ws.key or row["repo"] != ws.repo:
+            continue
+        reasons = []
+        if not row["complete"]:
+            reasons.append("incomplete")
+        if not matches_export(ws.root, row["tree"], Path(row["path"])):
+            reasons.append("unverified-content")
+        if any(entry["path"] == row["path"] for entry in ws.record["exports"]):
+            reasons.append("retained-evidence")
+        runs.append(dict(id=file.stem, purpose=row["purpose"], eligible=not reasons,
+                         reasons=reasons))
+    return runs
+
+
+def extract(root, tree, path):
+    entries = tree_entries(root, tree)
     path.mkdir(parents=True, exist_ok=False)
     with subprocess.Popen(["git", "--no-replace-objects", "-C", root, "cat-file", "--batch"],
                           env=git_env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
@@ -319,17 +635,23 @@ def extract(root, tree, path):
 
 
 def export(ws, c, path):
-    with lock(ws.store), lock(ws.change):
-        ws.read()
+    with lock(ws.common), lock(ws.store), lock(ws.change):
+        ws.refresh()
         ensure(c == candidate(ws), "candidate changed")
         reviewed(ws, c)
-        ws.registered = trees(ws.root)
+        identity = ws.observe_identity()
         path = ws.new_path(path)
+        reservation = reserve_run(ws, path, "unknown", c["commit"], c["tree"])
         extract(ws.root, c["tree"], path)
+        ws.recheck(identity)
+        ensure(c == candidate(ws) and matches_export(ws.root, c["tree"], path),
+               "candidate or exported content changed")
+        reviewed(ws, c)
         run = dict(commit=c["commit"], tree=c["tree"], digest=c["digest"],
                    generation=ws.binding["generation"], path=str(path),
                    run=len(ws.record["exports"])+1)
         ws.record["exports"].append(run)
+        finish_run(reservation)
         save(ws.file, ws.data, ws.old)
         return run
 
@@ -435,6 +757,8 @@ def evidence(change):
 
 def seal(ws, checked):
     with lock(ws.store), lock(ws.change):
+        ws.verify(primary=True)
+        ws.require_handoff()
         ensure(checked == evidence(ws.change) and ws.old == load(ws.file)
                and ws.binding == load(ws.index), "evidence changed, repeat archive checks")
         file = ws.change/"archive-seals.json"
@@ -457,7 +781,7 @@ def release(args, root):
     ensure(store.resolve() == store and store.is_dir(), "verify isolation store")
     repo = trees(root)[0][0].name
     index = store/(key+".json")
-    with lock(store), lock(path):
+    with lock(store.parent), lock(store), lock(path):
         data = load(path/"isolation.json", {})
         seals = load(path/"archive-seals.json", {})
         ensure(data.get("change") == key and set(data["repos"]) == set(seals)
@@ -467,5 +791,10 @@ def release(args, root):
                and not (store/(key+".pending")).exists(), "wrong repository or interrupted transaction")
         if index.exists():
             ensure(load(index) == binding, "wrong archived binding")
+            # The specification directory has moved. Check the original binding directly.
+            ws = Workspace(args, root, archived=path)
+            ws.binding = binding
+            ws.verify(primary=True)
+            ws.require_handoff()
             index.unlink()
         return dict(released=key, repo=repo)

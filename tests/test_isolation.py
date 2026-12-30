@@ -5,7 +5,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-import tempfile
+from worktree_fixture import persistent_directory
 import unittest
 
 HOME = Path(__file__).resolve().parents[1]
@@ -25,7 +25,7 @@ def commit(root, message):
 
 class Parallel(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
+        tmp = persistent_directory()
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name).resolve()
         self.repo = self.tmp / "service"
