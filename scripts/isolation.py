@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from functools import lru_cache
 
 
@@ -113,6 +114,14 @@ def trees(root):
     return result
 
 
+def paths_overlap(left, right):
+    # samefile cannot compare missing tails. Reserve case and Unicode aliases
+    # before Git creates any component, including during first use of a root.
+    return all(unicodedata.normalize("NFD", a.casefold()) ==
+               unicodedata.normalize("NFD", b.casefold())
+               for a, b in zip(left.parts, right.parts))
+
+
 def destination(path, registered):
     if not path or not path.is_absolute() or ".." in path.parts:
         raise ValueError("provide a new absolute path")
@@ -120,8 +129,7 @@ def destination(path, registered):
     ensure(path == path.resolve() and not path.is_symlink() and not path.exists(),
            f"{path}: choose a new path without links")
     for folder, _ in registered:
-        ensure(path != folder and folder not in path.parents and path not in folder.parents,
-               f"{path}: overlaps {folder}")
+        ensure(not paths_overlap(path, folder), f"{path}: overlaps {folder}")
     return path
 
 
@@ -141,7 +149,7 @@ def path_risk(path):
         if not base.is_absolute():
             return "unknown"
         resolved = base.resolve()
-        if resolved == path or resolved in path.parents or path in resolved.parents:
+        if paths_overlap(path, resolved):
             return "recyclable"
         if resolved.exists() and any(p.exists() and p.samefile(resolved)
                                      for p in (path, *path.parents)):

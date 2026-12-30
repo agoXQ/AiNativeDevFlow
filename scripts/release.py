@@ -75,15 +75,29 @@ def _run_holds(ws, ledger):
     for path in (ws.change/"releases"/ledger.folder.name).glob("*/*.intent.json"):
         intent = ws.iso.load(safe_file(path))
         record = known.get(intent["operationId"])
-        if not record or record["intent"] != intent:
+        if (not record or record["intent"] != intent or ws.key not in intent["members"]
+                or path.parent.name != intent["releaseId"]
+                or path.name != ws.iso.sha(intent["operationId"].encode())+".intent.json"):
             return ["verify-operation"]
         outcome = record["outcome"]
-        if outcome["status"] != "not-executed":
-            receipt = path.with_name(path.name.replace(".intent.", ".receipt."))
-            packet = ws.iso.load(receipt)
+        # The run belongs to every active participant in this operation. A
+        # missing peer completion marker keeps the whole run on hold.
+        for key in intent["members"]:
+            if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", key):
+                return ["verify-operation"]
+            folder = ws.change.parent/key
+            if not folder.exists() and not folder.is_symlink():
+                continue  # A completed member can already be archived.
+            member = folder/path.relative_to(ws.change)
+            if ws.iso.load(safe_file(member)) != intent:
+                return ["verify-operation"]
+            if outcome["status"] == "not-executed":
+                continue
+            receipt = member.with_name(member.name.replace(".intent.", ".receipt."))
+            packet = ws.iso.load(safe_file(receipt))
             if (packet != dict(intent=intent, outcome=outcome) or
                     outcome["status"] == "success"
-                    and not _published(ws.iso, ws.change, ledger.target_id, path, packet)):
+                    and not _published(ws.iso, folder, ledger.target_id, member, packet)):
                 return ["verify-receipt"]
         del known[intent["operationId"]]
     if any(ws.key in row["intent"]["members"] for row in known.values()):

@@ -231,6 +231,54 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(t.run_action("status", data=self.status)["next"], "query")
         self.assertEqual(self.target.calls, [self.opid])
 
+    def test_missing_peer_completion_prevents_cleanup(self):
+        t = self.t
+        t.prepare()
+        t.merge()
+        t.add_source("b")
+        t.prepare()
+        t.merge()
+        t.production()
+        t.approve("production")
+        executor = Target(t.base, "p0")
+        outcome = executor.execute(t.run_action("begin"), t.artifact)
+        t.record(**outcome)
+        status = dict(version=1, target=t.target, observed=dict(
+            t.data["observed"], base=t.h, revision="p1", baseProof="local"))
+        self.assertEqual(t.run_action("status", data=status)["state"], "delivered")
+        marker = next((t.changes/"a/releases").glob("*/*/*.complete.json"))
+
+        def released_test_run(key):
+            rows = t.cli("workspace", "status", key=key, root=t.repo)["runs"]
+            return next(r for r in rows if r["id"] == t.data["verification"]["testRun"])
+
+        # Other changes and targets may have pending writes of their own.
+        helpers.write(t.changes/"c"/marker.relative_to(t.changes/"a"), {"other": True})
+        foreign = t.changes/"a/releases"/("f"*64)/t.rid/marker.name.replace(".complete.", ".intent.")
+        helpers.write(foreign, {"other": True})
+        self.assertTrue(released_test_run("b")["eligible"])
+        marker.unlink()
+        self.assertEqual(t.run_action("status", data=status)["next"], "query")
+        for key in ("a", "b"):
+            row = released_test_run(key)
+            self.assertFalse(row["eligible"], key)
+            self.assertTrue(row["reasons"])
+        t.record(action="recover", **outcome)
+        self.assertEqual(t.run_action("status", data=status)["state"], "delivered")
+        self.assertEqual(executor.calls, [outcome["attempt"]])
+        self.assertTrue(released_test_run("b")["eligible"])
+        for kind in ("intent", "receipt"):
+            peer = marker.with_name(marker.name.replace(".complete.", f".{kind}."))
+            peer.rename(t.tmp/"held")
+            self.assertFalse(released_test_run("b")["eligible"], kind)
+            (t.tmp/"held").rename(peer)
+        foreign.unlink()
+        self.assertTrue(t.cli("check", "archive", "--seal", key="a")["allSealed"])
+        archive = t.changes/"archive/2026-12-30-a"
+        archive.parent.mkdir()
+        (t.changes/"a").rename(archive)
+        self.assertTrue(released_test_run("b")["eligible"])
+
     def test_legacy_run_stays_visible_without_reservation(self):
         t = self.t
         t.prepare()

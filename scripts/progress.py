@@ -212,7 +212,7 @@ def _checkpoint_dir(ws):
     path = Path.home()/".devflow"/"progress"/key/str(ws.binding["generation"])
     ws.iso.ensure(path.resolve() == path and ws.path_risk(path) == "persistent" and
                   not ws.iso.inside_repository(path) and
-                  not any(parent == path or parent in path.parents or path in parent.parents
+                  not any(ws.iso.paths_overlap(parent, path)
                           for parent in [_tree(ws), ws.change.parents[2],
                                          *(root for root, _ in ws.registered)]),
                   "choose a private persistent checkpoint directory outside the repository")
@@ -600,7 +600,7 @@ def _restore(ws, args):
         ok(ws.observe() == "missing" and root.resolve() == root, "verify original path and registration")
         ok(not ws.iso.inside_repository(root), "cannot restore inside another repository")
         for folder, _ in ws.registered:
-            ok(root not in folder.parents and folder not in root.parents, "overlapping worktree path")
+            ok(not ws.iso.paths_overlap(root, folder), "overlapping worktree path")
         gaps = sorted(set(state.get("uncovered", [])) |
                       ({"after-checkpoint"} if doc else {"uncommitted-unknown"}))
         plan = _digest("restore", ws.binding, ws.effective, state.get("checkpoint"), head,

@@ -7,6 +7,8 @@ import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
 
+import yaml
+
 from scripts import isolation as iso
 import test_isolation as fixtures
 from test_isolation import git, HOME
@@ -43,7 +45,6 @@ class Lifecycle(unittest.TestCase):
         home = self.tmp/"home"
         home.mkdir()
         custom = self.tmp/"custom"
-        import yaml
         with patch.dict(os.environ, HOME=str(home), DEVFLOW_RECYCLE_ROOTS=str(custom),
                         PYTHONPATH=str(Path(yaml.__file__).resolve().parents[1])):
             result = self.cli("workspace", "start", "--base", self.base)
@@ -56,6 +57,28 @@ class Lifecycle(unittest.TestCase):
             self.cli("workspace","replace","--path",custom/"next","--base",self.base,
                      "--generation","1","--reason","fixture decision",code=3)
             self.assertFalse(git(self.repo, "branch", "--list", "codex/a-2"))
+
+    def test_missing_cleanup_root_aliases_leave_no_side_effects(self):
+        home = self.tmp/"home"
+        home.mkdir()
+        custom = self.tmp/"Café"
+        with patch.dict(os.environ, HOME=str(home), DEVFLOW_RECYCLE_ROOTS=str(custom),
+                        PYTHONPATH=str(Path(yaml.__file__).resolve().parents[1])):
+            for root in (home/".CODEX/WorkTrees", self.tmp/"CAFE\u0301"):
+                with self.subTest(root=root):
+                    self.start("a", root/"alias", code=3)
+                    self.assertFalse(root.exists())
+                    self.assertFalse(git(self.repo, "branch", "--list", "codex/a-1"))
+                    self.assertFalse(self.state.exists())
+                    self.assertFalse(self.workspace().intent.exists())
+
+    def test_reserved_alias_before_directory_exists(self):
+        reserved = self.tmp/"Reserved"
+        for path in (self.tmp/"reserved"/"child", self.tmp/"RESERVED"):
+            with self.assertRaises(iso.Blocked):
+                iso.destination(path, [(reserved, None)])
+        other = self.tmp/"reserved-other"
+        self.assertEqual(iso.destination(other, [(reserved, None)]), other)
 
     def test_cleanup_pressure_and_legacy_warning(self):
         self.start()
