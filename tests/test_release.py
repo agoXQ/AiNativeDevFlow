@@ -7,7 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-import tempfile
+from worktree_fixture import persistent_directory
 import unittest
 from unittest.mock import patch
 
@@ -31,7 +31,7 @@ def read(path):
 
 class Release(unittest.TestCase):
     def setUp(self, *, bound=True):
-        tmp = tempfile.TemporaryDirectory()
+        tmp = persistent_directory()
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name).resolve()
         self.repo = self.tmp / "service"
@@ -130,8 +130,9 @@ class Release(unittest.TestCase):
         self.assertEqual(flow.RETAINED_PROTOCOL, "retained-v2")
         refused = self.cli("check", "prepare-release", code=3)
         self.assertIn("release", str(refused["missing"]))
-        with patch.object(flow.installer, "linked_profile", return_value=(self.paths["a"],
-                dict(commit="1"*40, profile="retained-v1", entries={}))):
+        selected = dict(home=self.paths["a"], primary=self.repo, view=None, binding=None,
+                        lock=dict(commit="1"*40, profile="retained-v1", entries={}))
+        with patch.object(flow.installer, "select_profile", return_value=selected):
             result = self.run_action("plan", 3)
             self.assertIn("migrate", str(result["missing"]))
 

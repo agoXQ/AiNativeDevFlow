@@ -48,12 +48,14 @@ def isolation_module():
                 raise ValueError("restore the managed legacy isolation module")
     spec = importlib.util.spec_from_file_location("devflow_isolation", root / name)
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
 
 # Bump this marker if retained scope calculation or manifest semantics change.
 RETAINED_PROTOCOL = "retained-v2"
+WORKSPACE_PROTOCOL = "persistent-v1"
 STAGES = "prd td coding test deploy".split()
 
 
@@ -108,7 +110,7 @@ def skill(root, folder):
     return str(file.relative_to(root))
 
 
-def select(root, stage, stack, entry):
+def select(root, stage, stack, entry, *, defaults=None, relative=None):
     mapping(entry, ["mode", "path", "base"])
     mode = entry.get("mode")
     require(mode in ("inherit", "extend", "override"), "check mode")
@@ -116,18 +118,23 @@ def select(root, stage, stack, entry):
     require(("path" in entry) == (mode != "inherit"), "check path for mode")
     base = entry.get("base", "stack" if stage in stack else "default")
     require(base in ("default", "stack"), "use stack or default")
+    def source(base, folder):
+        path = skill(base, folder)
+        return path if base == (relative or root) else str(base/path)
+
+    home, prefix = defaults or (root, "")
     sources = []
     reasons = []
-    selected = skill(root, stack[stage]) if stage in stack else None
+    selected = source(root, stack[stage]) if stage in stack else None
     if mode != "override":
         if base == "stack":
             require(selected, "define stack mapping")
             sources.append(selected)
         else:
-            sources.append(skill(root, ".agents/skills/devflow-" + stage))
+            sources.append(source(home, prefix+".agents/skills/devflow-" + stage))
         reasons.append(base)
     if mode != "inherit":
-        custom = skill(root, entry["path"])
+        custom = source(root, entry["path"])
         if custom in sources:
             reasons.append("duplicate skipped")
         else:
@@ -136,7 +143,7 @@ def select(root, stage, stack, entry):
     return dict(mode=mode, sources=sources, reason=reasons)
 
 
-def inspect(root):
+def inspect(root, *, defaults=None, relative=None):
     name = ".devflow/config.yaml"
     cfg = {"version": 1}
     if (root / name).exists() or (root / name).is_symlink():
@@ -148,7 +155,8 @@ def inspect(root):
     result = {}
     for stage in STAGES:
         try:
-            result[stage] = select(root, stage, stack, entries.get(stage, {"mode": "inherit"}))
+            result[stage] = select(root, stage, stack, entries.get(stage, {"mode": "inherit"}),
+                                   defaults=defaults, relative=relative)
         except Invalid as exc:
             raise Invalid(f"skills/stack.{stage}: {exc}") from None
         except (OSError, RuntimeError, ValueError, yaml.YAMLError):
@@ -314,7 +322,7 @@ def check(args, root, stages, *, member_only=False):
         prefix = view["prefix"] if view else ""
         plan = []
         for path in stages["deploy"]["sources"]:
-            origin = args.home if Path(path).is_absolute() else root
+            origin = guide_origin(args.home, root, path)
             name = str(Path(path).relative_to(origin)) if Path(path).is_absolute() else path
             plan.append((name.removeprefix(prefix), local(origin, name).read_text()))
         if not (level == 5 and delivery.get("environment") == "documentation"
@@ -331,37 +339,82 @@ def check(args, root, stages, *, member_only=False):
     return result
 
 
+def guide_origin(home, root, path):
+    """Resolve routed paths against their trusted installation or project root."""
+    path = Path(path)
+    if not path.is_absolute():
+        return root
+    if path.is_relative_to(home):
+        return home
+    primary = isolation_module().trees(root)[0][0]
+    require(path.is_relative_to(primary), "check the project guide location")
+    return primary
+
+
+def project_source(root, primary, binding):
+    """Use project overrides at the actual worktree. Never mask a deleted config."""
+    name = ".devflow/config.yaml"
+    if not binding or root == primary:
+        return root
+    config = root / name
+    if config.exists() or config.is_symlink():
+        return root
+    git = isolation_module().git
+    if any(git(root, "ls-tree", rev, "--", name) for rev in (binding["base"], "HEAD")):
+        raise installer.Problem("Restore the original project configuration before resuming", 3)
+    return primary
+
+
 def routed(root, args, lock):
     args.view = None
     args.shared = False
-    master = (args.change_root or root).resolve(strict=True)
-    home, lock = installer.linked_profile(root, master, args.change, lock, sys.modules[__name__])
-    stages = inspect(root)
-    result = dict(version=1, stages=stages)
-    args.home = home
-    args.managed = bool(lock) or (root / "scripts/devflow.py").exists()
+    args.selection = args.effective = None
     args.protocol = RETAINED_PROTOCOL
+    master = (args.change_root or root).resolve(strict=True)
+    workspace = args.command == "workspace"
+    # A completed archive has no active change folder. Authenticate it in release().
+    if workspace and args.action == "release":
+        return dict(version=1, stages={})
+    selected = installer.select_profile(
+        root, master, args.change, lock, sys.modules[__name__],
+        retry=workspace and args.action in ("start", "replace"),
+        restore=workspace and args.action in ("restore", "acknowledge"))
+    home, lock = selected["home"], selected["lock"]
+    if workspace and args.action == "replace" and selected.get("needs_retention"):
+        raise installer.Problem("原工作树使用不同版本，先通过兼容升级保留该需求版本再换代。", 3)
+    args.home, args.view = home, selected["view"]
+    args.selection = selected.get("selection")
+    args.managed = bool(lock) or (root/"scripts/devflow.py").exists()
+    item = selected.get("item")
+    result = dict(version=1, stages={})
+    if item:
+        result["item"] = item
     if home != root:
         result["effectiveRoot"] = str(home)
-    if not lock:
-        return result
-    if args.change and args.action != "release":
-        args.view = installer.resolve(home, master, args.change, lock)
     prefix = args.view["prefix"] if args.view else ""
-    if prefix or home != root:
-        for stage, plan in stages.items():
-            original = ".agents/skills/devflow-"+stage+"/SKILL.md"
-            if plan["sources"][0] == original:
-                plan["sources"][0] = skill(home, prefix+original.removesuffix("/SKILL.md"))
-                if home != root:
-                    plan["sources"][0] = str(home/plan["sources"][0])
-    effective = args.view["pin"] if args.view else installer.identity(lock)
-    args.protocol = effective["profile"]
-    args.shared = effective["profile"] == installer.SHARED
-    result.update(commit=lock["commit"], release=lock.get("release"),
-                  effective=effective,
-                  schema=prefix+"openspec/schemas/devflow", guide=prefix+"FLOW.md",
-                  reviewTemplate=prefix+"review-template.md")
+    effective = (item or {}).get("effective")
+    if effective is None and lock:
+        effective = args.view["pin"] if args.view else installer.identity(lock)
+    if effective:
+        args.effective = effective
+        args.protocol = effective["profile"]
+        args.shared = args.protocol == installer.SHARED
+        result.update(commit=(lock or effective)["commit"], release=(lock or effective).get("release"),
+                      effective=effective)
+    if selected.get("unavailable"):
+        # The trusted Git blobs have not yet been materialised on the primary.
+        if not (args.command == "inspect" or workspace and args.action in ("status","restore","acknowledge")
+                or args.command == "release" and args.action in ("status","recover")):
+            raise installer.Problem("Restore the original tree or retain its verified materials first", 3)
+        result.update(diagnostics=["原版资料尚未固化，先恢复工作树或执行已核实的兼容升级。"])
+        return result
+    project = project_source(root, selected["primary"], selected.get("binding"))
+    if project != root:
+        result["projectRoot"] = str(project)
+    result["stages"] = inspect(project, defaults=(home, prefix), relative=root)
+    if lock:
+        result.update(schema=prefix+"openspec/schemas/devflow", guide=prefix+"FLOW.md",
+                      reviewTemplate=prefix+"review-template.md")
     return result
 
 
@@ -374,6 +427,7 @@ def main():
     parser.add_argument("--change-root", type=Path)
     parser.add_argument("--change")
     parser.add_argument("--action")
+    parser.add_argument("--apply", help="工作树恢复计划或当前进度缺口摘要")
     parser.add_argument("--input", type=Path, help="整版交付 JSON 事实文件")
     parser.add_argument("--release", help="整版清单摘要")
     try:
@@ -387,6 +441,9 @@ def main():
     isolation.arguments(parser)
     args = parser.parse_args()
     try:
+        if args.apply is not None:
+            require(args.command == "workspace" and args.action in ("restore", "acknowledge")
+                    and re.fullmatch("[0-9a-f]{64}", args.apply), "check --apply and workspace action")
         root = args.root.resolve(strict=True)
         raw = installer.read(root, installer.LOCK)
         if raw and (root/".git").exists():
@@ -404,14 +461,22 @@ def main():
             if args.shared:
                 raise isolation.Blocked("旧共享目录需求请先用 devflow migrate 预演迁移。")
             result = isolation.execute(args, root)
-            if lock:
+            if (args.command == "workspace" and args.action in ("status", "start", "replace")
+                    and "runs" in result):
+                ws = isolation.Workspace(args, root)
+                ws.read()
+                result["runs"].extend(release_module().run_status(ws))
+            if output.get("effective"):
                 result["effective"] = output["effective"]
             output = result
         elif args.command == "check":
             output.update(check(args, root, stages))
         return installer.emit(args, output, 0 if output.get("allowed", True) else 3)
     except installer.Problem as exc:
-        return installer.emit(args, dict(allowed=False, missing=[str(exc)]), exc.code)
+        result = dict(allowed=False, missing=[str(exc)])
+        if getattr(exc, "item", None):
+            result["item"] = exc.item
+        return installer.emit(args, result, exc.code)
     except isolation.Blocked as exc:
         return installer.emit(args, dict(allowed=False, missing=[str(exc)]), 3)
     except (Invalid, OSError, RuntimeError, ValueError, KeyError, TypeError, IndexError, yaml.YAMLError) as exc:

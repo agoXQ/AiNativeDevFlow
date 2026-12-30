@@ -53,6 +53,130 @@ def targets(iso, folder):
     return result
 
 
+def _published(iso, folder, tid, file, packet):
+    marker = file.with_name(file.name.replace(".intent.", ".complete."))
+    if marker.resolve() != marker:
+        return False
+    gates = iso.load(safe_file(folder/"gates.json"))
+    intent = packet["intent"]
+    repo = intent["target"]["repo"]
+    pointer = gates["deliveries"].get(repo, {}).get("targets", {}).get(tid)
+    return (pointer == dict(operationId=intent["operationId"], releaseId=intent["releaseId"],
+                            digest=Ledger.packet_digest(iso, packet)) and iso.load(marker) == pointer)
+
+
+def _run_holds(ws, ledger):
+    """Do not allow cleanup when a target has an unresolved or unverified attempt."""
+    rows = ledger.history()
+    if ledger.pending(rows):
+        return ["pending-operation"]
+    known = {row["intent"]["operationId"]: row for row in rows}
+    # A missing local log or member copy must never look like permission to clean.
+    for path in (ws.change/"releases"/ledger.folder.name).glob("*/*.intent.json"):
+        intent = ws.iso.load(safe_file(path))
+        record = known.get(intent["operationId"])
+        if (not record or record["intent"] != intent or ws.key not in intent["members"]
+                or path.parent.name != intent["releaseId"]
+                or path.name != ws.iso.sha(intent["operationId"].encode())+".intent.json"):
+            return ["verify-operation"]
+        outcome = record["outcome"]
+        # The run belongs to every active participant in this operation. A
+        # missing peer completion marker keeps the whole run on hold.
+        for key in intent["members"]:
+            if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", key):
+                return ["verify-operation"]
+            folder = ws.change.parent/key
+            if not folder.exists() and not folder.is_symlink():
+                continue  # A completed member can already be archived.
+            member = folder/path.relative_to(ws.change)
+            if ws.iso.load(safe_file(member)) != intent:
+                return ["verify-operation"]
+            if outcome["status"] == "not-executed":
+                continue
+            receipt = member.with_name(member.name.replace(".intent.", ".receipt."))
+            packet = ws.iso.load(safe_file(receipt))
+            if (packet != dict(intent=intent, outcome=outcome) or
+                    outcome["status"] == "success"
+                    and not _published(ws.iso, folder, ledger.target_id, member, packet)):
+                return ["verify-receipt"]
+        del known[intent["operationId"]]
+    if any(ws.key in row["intent"]["members"] for row in known.values()):
+        return ["verify-operation"]
+    return []
+
+
+def _integration_holds(ws, plan, row):
+    iso = ws.iso
+    path = Path(row["path"])
+    if path.resolve() != path or not path.is_dir() or (path, None) not in ws.registered:
+        return ["verify-worktree"]
+    if iso.raw(path, "--no-optional-locks", "status", "--porcelain", "--ignored",
+               "--untracked-files=all", "--ignore-submodules=none"):
+        return ["unresolved-or-local-edits"]
+    # Clean files alone don't establish that a reviewed, reproducible commit exists.
+    frozen = iso.git(ws.root, "rev-parse", "--verify", "refs/devflow/integrations/"+plan)
+    if (iso.git(path, "rev-parse", "HEAD") != frozen or
+            iso.git(path, "show", "-s", "--format=%P", frozen).split() != [row["main"], row["source"]]):
+        return ["verify-integration"]
+    return []
+
+
+def run_status(ws):
+    """Read-only eligibility hints. Never remove an integration or a run."""
+    iso = ws.iso
+    result, holds = [], {}
+    storage = ws.common/"devflow-releases"
+    reservations = ws.common/"devflow-runs"
+    iso.ensure(storage == storage.resolve() and reservations == reservations.resolve(),
+               "verify release run storage")
+    for file in sorted(storage.glob("*/plans/*.json")) + sorted(reservations.glob("*.json")):
+        row = iso.load(safe_file(file))
+        if ws.key not in row.get("members", []):
+            continue
+        integration = file.parent.name == "plans"
+        run = file.stem if integration else row["run"]
+        purpose = "integration" if integration else row["purpose"]
+        try:
+            ledger = Ledger(iso, ws.common, row["targetId"])
+            if ledger.folder not in holds:
+                holds[ledger.folder] = _run_holds(ws, ledger)
+            reasons = list(holds[ledger.folder])
+            if integration:
+                iso.ensure(file.parent.parent == ledger.folder and re.fullmatch("[a-f0-9]{64}", run),
+                           "verify integration identity")
+                reasons.extend(_integration_holds(ws, run, row))
+            else:
+                iso.ensure(re.fullmatch("[a-f0-9]{32}", run) and purpose in ("test", "build"),
+                           "verify release run")
+                registered = ledger.folder/"runs"/(run+".json")
+                iso.ensure(registered.resolve() == registered, "verify registered run path")
+                expected = {k: row[k] for k in ("run","releaseId","targetId","purpose","path","commit","tree")}
+                if not row["complete"] or iso.load(registered) != expected:
+                    reasons.append("incomplete")
+                elif (iso.git(ws.root, "rev-parse", "--verify", iso.object_id(row["commit"])+"^{tree}")
+                      != row["tree"] or not iso.matches_export(ws.root, row["tree"], Path(row["path"]))):
+                    reasons.append("unique-or-unverified-content")
+        except (iso.Blocked, OSError, ValueError, KeyError, TypeError):
+            reasons = ["verify-evidence"]
+        result.append(dict(id=run, purpose=purpose, eligible=not reasons, reasons=reasons))
+    # Old launchers recorded completed exports only. They remain visible while
+    # lack of a reservation prevents certifying cleanup eligibility.
+    seen = {item["id"] for item in result}
+    for file in sorted(storage.glob("*/runs/*.json")):
+        if file.stem in seen:
+            continue
+        row = iso.load(safe_file(file))
+        rid = row.get("releaseId")
+        if not re.fullmatch("[0-9a-f]{64}", rid or ""):
+            continue
+        manifest = ws.change/"releases"/file.parents[1].name/rid/"manifest.json"
+        if (manifest.resolve() == manifest and manifest.is_file()
+                and ws.key in iso.load(manifest).get("members", [])):
+            result.append(dict(id=file.stem, purpose=row["purpose"], eligible=False,
+                               reasons=["verify-legacy-run"]))
+    return result
+
+
 class Release:
     def __init__(self, flow, args, root):
         self.flow, self.args, self.root = flow, args, root
@@ -67,6 +191,7 @@ class Release:
         self.common = self.ws.common
         self.rid = args.release
         self.profiles = {}
+        self.identities = {}
 
     def member(self, key):
         if key in self.profiles:
@@ -77,11 +202,15 @@ class Release:
         args.change_root = self.changes.parents[1]
         args.input = args.release = None
         ws = self.iso.Workspace(args, self.root)
-        ws.read()
-        path = Path(ws.binding["path"]) if ws.binding else self.ws.registered[0][0]
-        if ws.binding:
-            ws.root = path
-            ws.verify()
+        try:
+            ws.read()
+            path = Path(ws.binding["path"]) if ws.binding else self.ws.registered[0][0]
+            if ws.binding:
+                ws.root = path
+                self.identities[key] = (ws, ws.observe_identity())
+                ws.require_handoff()
+        except self.iso.Blocked as exc:
+            raise self.iso.Blocked(f"{key}: {exc}") from exc
         inst = self.flow.installer
         lock = inst.load_lock(inst.read(path, inst.LOCK), self.flow)
         stages = self.flow.routed(path, args, lock)["stages"]
@@ -94,6 +223,21 @@ class Release:
         result = (folder, checked["scopes"]["coding"], args.home, path, stages)
         self.profiles[key] = result
         return result
+
+    def recheck_members(self):
+        for key, (ws, identity) in self.identities.items():
+            try:
+                ws.recheck(identity)
+                ws.require_handoff()
+            except self.iso.Blocked as exc:
+                raise self.iso.Blocked(f"{key}: {exc}") from exc
+
+    def frozen_members(self):
+        """Each operation must still refer to the same participants and decisions."""
+        for key in self.members:
+            folder, design, *_ = self.member(key)
+            self.ensure(self.iso.load(self.copy_dir(folder)/"manifest.json") == self.manifest and
+                        self.manifest["designs"][key] == design, f"{key}: changed release evidence")
 
     def load_input(self):
         self.ensure(self.args.input, "release --input required")
@@ -313,14 +457,8 @@ class Release:
             self.ensure(packet["intent"] == intent and
                         (result is None or result == packet["outcome"]), "conflicting portable receipt")
             result = self.ledger.validate(intent, packet["outcome"])
-            if result["status"] == "success":
-                gates = self.iso.load(safe_file(folder/"gates.json"))
-                repo = intent["target"]["repo"]
-                pointer = gates["deliveries"].get(repo, {}).get("targets", {}).get(self.tid)
-                marker = self.record_path(path.with_name(path.name.replace(".intent.", ".complete.")))
-                if pointer != dict(operationId=intent["operationId"], releaseId=intent["releaseId"],
-                                   digest=self.digest(packet)) or self.iso.load(marker) != pointer:
-                    complete = False
+            if result["status"] == "success" and not _published(self.iso, folder, self.tid, path, packet):
+                complete = False
         return dict(intent=intent, outcome=result, complete=complete and result is not None)
 
     def history(self):
@@ -328,6 +466,7 @@ class Release:
         if hasattr(self, "_history"):
             return self._history
         rows = {r["intent"]["operationId"]: r for r in self.ledger.history()}
+        checked = set()
         for file in self.changes.glob(f"*/releases/{self.folder.name}/*/*.intent.json"):
             intent = self.iso.load(self.record_path(file))
             opid = intent["operationId"]
@@ -336,9 +475,25 @@ class Release:
                         file.parent.name == intent["releaseId"] ==
                         self.digest("release-v2", intent["manifest"]), "verify portable intent")
             if opid in rows:
-                self.ensure(rows[opid]["intent"] == intent, "conflicting portable intent")
+                row = rows[opid]
+                self.ensure(row["intent"] == intent, "conflicting portable intent")
+                if (opid not in checked and row["complete"]
+                        and row["outcome"]["status"] not in ("unknown", "not-executed")):
+                    mirror = self.portable_result(intent, file)
+                    self.ensure(mirror["outcome"] in (None, row["outcome"]),
+                                "conflicting portable result")
+                    row["complete"] = mirror["complete"]
+                checked.add(opid)
                 continue
             rows[opid] = self.portable_result(intent, file)
+            checked.add(opid)
+        # No portable intent at all can mean either an archived release or lost
+        # evidence. Keep the attempt pending while any member is still active.
+        for opid in rows.keys() - checked:
+            row = rows[opid]
+            if any((self.changes/self.flow.installer.change_id(key)).is_dir()
+                   for key in row["intent"]["members"]):
+                row["complete"] = False
         self._history = list(rows.values())
         return self._history
 
@@ -394,14 +549,16 @@ class Release:
 
     def stage(self):
         self.ensure(self.src, "already merged, use freeze")
-        with self.ledger.locked([self.ws.change]):
+        with self.ledger.locked([self.member(k)[0] for k in self.members]):
+            self.recheck_members()
             step = self.iso.load(self.stage_file)
             if step:
                 self.ensure(step["path"] == str(self.args.path), "use original integration path")
                 path = self.integration()
             else:
                 path = self.new_path()
-                step = dict(path=str(path), main=self.main, source=self.src["commit"])
+                step = dict(path=str(path), main=self.main, source=self.src["commit"],
+                            members=self.members, targetId=self.tid)
                 self.put(self.stage_file, step)
                 self.git(self.root, "worktree", "add", "--detach", str(path), self.main)
             head = self.git(path, "rev-parse", "HEAD")
@@ -431,6 +588,7 @@ class Release:
             if head == self.main:
                 self.ensure(self.git(path, "rev-parse", "MERGE_HEAD") == self.src["commit"],
                             "verify current trial merge")
+            self.recheck_members()
             return self.reply("conflicts" if conflicts else "staged", "resolve" if conflicts else "freeze",
                               path=str(path), conflicts=conflicts, plan=self.plan_id)
 
@@ -474,6 +632,7 @@ class Release:
         strings(resolution, "proof")
         self.ensure(resolution["status"] == "compatible", "review business behavior before merging")
         with self.ledger.locked([self.member(k)[0] for k in self.members]):
+            self.recheck_members()
             h = self.main
             entries = list(self.entries)
             if self.src:
@@ -508,6 +667,7 @@ class Release:
                             diff=self.diff(self.base, h), sources=entries, members=self.members,
                             designs=self.designs, dependencies=self.deps)
             self.rid = self.digest("release-v2", manifest)
+            self.recheck_members()
             self.put(self.folder/"manifests"/(self.rid+".json"), manifest)
             for key in self.members:
                 self.put(self.copy_dir(self.member(key)[0])/"manifest.json", manifest)
@@ -534,13 +694,21 @@ class Release:
         purpose = self.data["purpose"]
         expect(purpose in ("test", "build"), "purpose must be test or build")
         with self.ledger.locked(self.folders):
+            self.frozen_members()
+            self.ensure(not self.ledger.pending(self.history()), "recover pending release operation first")
             path = self.new_path()
             self.ensure(self.git(self.root, "rev-parse", self.h+"^{tree}") == self.manifest["tree"],
                         "verify release commit and tree")
             run = uuid.uuid4().hex
             row = dict(run=run, releaseId=self.rid, targetId=self.tid, purpose=purpose,
                        path=str(path), commit=self.h, tree=self.manifest["tree"])
+            file = self.iso.reserve_run(self.ws, path, purpose, self.h, row["tree"])
+            reserved = self.iso.load(file)
+            self.iso.save(file, dict(reserved, members=self.members, **row), reserved)
             self.iso.extract(self.root, row["tree"], path)
+            self.ensure(self.iso.matches_export(self.root, row["tree"], path), "incomplete release export")
+            self.recheck_members()
+            self.iso.finish_run(file)
             self.put(self.folder/"runs"/(run+".json"), row)
             return self.reply("exported", purpose, **row)
 
@@ -564,10 +732,9 @@ class Release:
         self.ensure(v["result"] == "pass" and isinstance(checks, dict) and
                     set(checks) == set(self.members), "check entire release result")
         reports = {}
+        self.frozen_members()
         for key in self.members:
             folder, design, *_ = self.member(key)
-            self.ensure(self.iso.load(self.copy_dir(folder)/"manifest.json") == self.manifest and
-                        self.manifest["designs"][key] == design, f"{key}: changed release evidence")
             spec = "\n".join(p.read_text() for p in (folder/"specs").rglob("spec.md"))
             required = set(re.findall(r"\bAC-\d+(?:\.\d+)*", spec))
             g = self.iso.load(safe_file(folder/"gates.json"))
@@ -624,6 +791,7 @@ class Release:
             self.production()
         self.decisions = {f.name: {action:self.approval(f, action, group)
                                    for action, group in self.groups.items()} for f in self.folders}
+        self.recheck_members()
         return dict(allowed=not self.missing, missing=self.missing, memberScopes=self.scopes,
                     groups=self.groups, scopes=self.scopes[self.key], releaseId=self.rid,
                     members=self.members, commit=self.h)
@@ -661,7 +829,7 @@ class Release:
             guides[key] = []
             for name in stages["deploy"]["sources"]:
                 path = Path(name)
-                parent = home if path.is_absolute() else root
+                parent = self.flow.guide_origin(home, root, path)
                 relative = str(path.relative_to(parent)) if path.is_absolute() else name
                 guide = self.flow.local(parent, relative)
                 guides[key].append([relative, self.iso.sha(guide.read_bytes())])
@@ -710,9 +878,12 @@ class Release:
                               production=getattr(self, "production_facts", None),
                               expectedBase=self.base, expectedRevision=self.rev, previous=self.main,
                               artifact=e.get("artifact"))
+                self.recheck_members()
                 fresh = self.ledger.begin(intent)
             for folder in self.folders:
                 self.put(self.operation_path(folder, e["operationId"], "intent"), intent)
+            if fresh:
+                self.recheck_members()
             return self.reply("ready" if fresh else "registered", e["op"] if fresh else "query",
                               releaseId=self.rid, commit=self.h, members=self.members,
                               operationId=e["operationId"], expectedBase=intent["expectedBase"],
@@ -742,26 +913,75 @@ class Release:
                 targets_index[self.tid] = pointer
                 writes[file] = data
                 # The ledger applies these last, after every receipt and pointer.
-                writes[self.operation_path(folder, opid, "complete")] = pointer
+                marker = self.operation_path(folder, opid, "complete")
+                self.ensure(self.iso.load(marker) in (None, pointer), "conflicting completion marker")
+                writes[marker] = pointer
         return writes
+
+    def original_attempt(self, outcome):
+        """Corroborate the original intent on every retry, including partial writes."""
+        opid = outcome["operationId"]
+        prior = self.ledger.get(opid)
+        copies = [self.iso.load(self.operation_path(f, opid, "intent")) for f in self.folders]
+        intent = prior["intent"] if prior else copies[0]
+        self.ensure(intent and all(copy == intent for copy in copies)
+                    and intent["operationId"] == opid and intent["targetId"] == self.tid
+                    and intent["target"] == self.target and intent["manifest"] == self.manifest
+                    and intent["commit"] == self.h and intent["members"] == self.members
+                    and intent["releaseId"] == self.rid, "verify original operation and member intents")
+        execution = intent["execution"]
+        self.ensure(execution["operationId"] == opid and execution["op"] == intent["op"]
+                    and isinstance(execution.get("permission"), str) and execution["permission"].strip()
+                    and intent["accepted"]["releaseId"] == self.rid,
+                    "verify original execution permission")
+        groups = {"prepare-release": self.digest("accept-v2", intent["accepted"])}
+        if intent["op"] != "merge":
+            production = intent["production"]
+            self.ensure(production["accept"] == groups["prepare-release"]
+                        and production["target"] == self.target and production["execution"] == execution
+                        and execution["artifact"] == intent["artifact"] and execution["attempt"] == opid,
+                        "verify original production inputs")
+            groups["production"] = self.digest("production-v2", production)
+        self.ensure(intent["groups"] == groups, "verify original release decisions")
+        result = self.ledger.validate(intent, outcome)
+        for folder in self.folders:
+            key = folder.name
+            self.ensure(self.iso.load(self.copy_dir(folder)/"manifest.json") == self.manifest
+                        and targets(self.iso, folder).get(self.tid) == self.target,
+                        f"{key}: verify original manifest and target")
+            gates = self.iso.load(safe_file(folder/"gates.json"))
+            review = safe_file(folder/"review.md").read_text()
+            # A later approval cannot substitute for the decision on the actual attempt.
+            for action, group in groups.items():
+                row = intent["decisions"][key][action]
+                scope = self.digest("member-v2", key, action, self.repo, group)
+                self.ensure(row in gates["approvals"] and row.get("reference")
+                            and row["reference"] in review and row.get("date")
+                            and row["repo"] == self.repo and row["action"] == action
+                            and row["status"] == "approved" and row["group"] == group
+                            and row["scope"] == intent["scopes"][key][action] == scope,
+                            f"{key}: verify original {action} approval")
+            packet = self.iso.load(self.operation_path(folder, opid, "receipt"))
+            if packet is not None:
+                old = packet["outcome"]
+                self.ensure(packet["intent"] == intent and (old == result or
+                            (old["status"] == "failed" and "recovery" in result
+                             and dict(old, recovery=result["recovery"]) == result)),
+                            f"{key}: conflicting portable outcome")
+        return prior, intent
 
     def record(self):
         outcome = self.data["outcome"]
         strings(outcome, "operationId status proof")
         with self.ledger.locked(self.folders):
-            if self.args.action == "recover" and not self.ledger.get(outcome["operationId"]):
+            recovering = self.args.action == "recover"
+            if not recovering:
+                self.frozen_members()
+            prior, intent = self.original_attempt(outcome)
+            if recovering and not prior:
                 # Reconstitute the exact prior intent only. Never signal a new remote write.
-                copies = [self.iso.load(self.operation_path(f, outcome["operationId"], "intent"))
-                          for f in self.folders]
-                intent = copies[0]
-                self.ensure(intent and all(other == intent for other in copies) and
-                            intent["manifest"] == self.manifest and intent["target"] == self.target
-                            and intent["releaseId"] == self.rid and intent["members"] == self.members
-                            and intent["operationId"] == outcome["operationId"],
-                            "restore matching portable release intents before recovery")
-                self.ledger.validate(intent, outcome)
                 self.ledger.begin(intent)
-            row = self.ledger.record(self.rid, outcome, self.publish)
+            row = self.ledger.record(self.rid, outcome, self.publish, repair=recovering)
         result = row["outcome"]
         status = result["status"]
         if status == "merged" and result["commit"] != self.h:

@@ -73,20 +73,39 @@ skills:
 - 迁移仅处理一个需求。执行 `devflow migrate --change <id> --dry-run`。需创建工作区时同时加 --base <已复核的完整 HEAD> --path <新的仓外绝对路径>。先核实旧任务修改归属和提交，目录混杂时停止。核实计划后保留其他参数，把 --dry-run 换为 --apply <计划摘要>。过期计划必须重新预演。新工作树须核对实际安装内容与目标版本一致后再开发。迁移不会批准已变化的验收或生产范围。
 - 默认使用中文摘要，--verbose 提供完整提交、文件及审批范围。自动化加 --json，JSON 里的 version 为格式号，release 为可空的发布名，commit 为准确的提交，effective 对应具体需求。未标版本使用短号辨认。正式发布后核实唯一 vX.Y.Z 标签精确指向发布提交，默认分支有新提交时无参更新仍选择 HEAD，不能用最近标签冒充当前版本。标签需按实际发布授权另行创建。
 
+### 两仓兼容升级
+
+1. 使用支持持久工作树的独立启动器，确定包含修复的正式完整提交 N、规格主仓 S 和两个目标主工作树。分别备份和核实本地安装、版本资料、定制指引、暂存区、业务文件与权限，记录初始需求和审批。不要只用主干 HEAD 作备份。
+2. 从每仓运行 `devflow update --root . --change-root <S> --version <N> --dry-run --json`，核对各自的 plan、changes、items、conflicts 与 blockers。retain 表示原版可保留，restore 表示原版有依据但业务树待恢复，blocked 表示需先核对身份或材料。目录风险与工作进度分别查看 risk 和 progress。只要一个仓有真实阻塞，两个仓都停在预演。
+3. 两仓均预演通过后，分别把 --dry-run 换成 `--expect-plan <本仓的计划摘要>`。逐仓执行并验证。每仓检查 doctor、version、openspec schema validate devflow，逐需求比对 --change 及 --change-root 下的 effective、指引、证据和待恢复清单，复查业务编辑、权限、索引和历史审批未变。同版预演应无文件改动。
+4. 若第二仓失败，记录已生效和未完成的范围，停止扩大操作。先确认第一仓未漂移、第二仓事务已核实。两次执行间新增需求时，保持 N 不变，按各仓实际切换时点重做预演，核实跨仓关联后仅续作未完成仓。未完成验证不得报整体成功。
+
+旧需求优先按已核实的保留项或显式迁移决定选版。没有决定时，绑定需求以本仓最新一代可核实的原版为准，草案保留本次切换前的默认版。升级后新增的需求使用已经安装的默认版。不会在升级时搬迁、重建或提前归档工作树。仅缺目录时必须有一致的双侧登记、原分支、基线、本代 reviewed 完整差异和可信版本材料。可从主目录查询或更新框架，依赖工作树的操作仍须先恢复。
+
 ## 同仓并行开发
 
 按需求实际版本选择流程。shared-v1 保留共享目录规则。worktree-v1 与 retained-v1 按保留指引单项交付，依赖先上线。retained-v2 的生产交付即使只有一个需求也走[整版交付](#整版交付)。禁止仅按锁格式、目录名或是否已有绑定推断协议。
 
-工作树流程出现多个活动需求或仓库已有隔离占用时，Coding 起每个变更在每个目标仓使用独立工作区。历史任务先核实归属再迁移，保持原目录不动。需要支持目录锁的 POSIX 系统和支持 worktree list --porcelain -z 的 Git。仅在信任的仓库运行，Git 操作可能触发项目钩子。先把框架及项目配置纳入基线。
+工作树流程出现多个活动需求或仓库已有隔离占用时，Coding 起每个变更在每个目标仓使用独立工作区。历史任务先核实归属再迁移，保持原目录不动。需要支持目录锁的 POSIX 系统和支持 worktree list --porcelain -z 的 Git。仅在信任的仓库运行，Git 操作可能触发项目钩子。业务基线可带旧安装或原本未接入，使用支持持久工作树的独立启动器从主工作树核实生效资料。已有安装被删改时先修复。
 
-下文命令为参数示例。使用目标仓已安装的 scripts/devflow.py，所有 workspace、candidate 和 check 都带 --change <id> --change-root <规格主仓绝对路径> --root <目标工作树绝对路径>。OpenSpec 材料只写在规格主仓。执行各阶段前重新 inspect。
+下文命令为参数示例。使用新版独立启动器 devflow，所有 workspace、candidate 和 check 都带 --change <id> --change-root <规格主仓绝对路径> --root <目标工作树绝对路径>。OpenSpec 材料只写在规格主仓。执行各阶段前重新 inspect。
 
 ### 创建和恢复
 
-1. 首次在目标主工作树使用 workspace --action start --base <已核实的完整提交号> --path <仓外新目录>。Codex 使用 ~/.codex/worktrees/<唯一名>/<repo>，创建后将工作树关联到当前会话。同一请求可重试。检查返回的 repo、branch、path 和 generation。逐仓使用唯一主目录名。
+1. 首次在目标主工作树使用 `workspace --action start --base <已核实的完整提交号>`。默认放在 `~/.devflow/worktrees/<唯一名>/<repo>`。可用 --path 指定全新持久仓外目录。禁止放在客户端回收区、仓内或系统临时根。自定义回收根通过 DEVFLOW_RECYCLE_ROOTS 按系统路径分隔符追加，不能屏蔽原有检查。避免自动关联受管会话，接入方无法确认关联后仍持久时不要启用。既有回收区工作树保留原绑定并提示风险。同一请求可重试。检查返回的 repo、branch、path 和 generation。逐仓使用唯一主目录名。
 2. 重开用 workspace --action status。从主工作树定位，切到返回路径后复查，通过 coding 检查后再写代码。A 和 B 可以从相同提交出发。不要从 B 的开发分支启动 A。
-3. 变更目录的 isolation.json 与 Git 公共目录 devflow-isolation 下的索引必须一致。锁冲突等写入完成后重查。遇到 pending、路径缺失或记录不一致，暂停写入，备份两侧记录并核实 git worktree list --porcelain、分支和实际修改。恢复原路径并按事务意图补齐一致的绑定，核实完成后再移走 pending。不得删索引退回单任务。
+3. 变更目录的 isolation.json 与 Git 公共目录 devflow-isolation 下的索引必须一致。锁冲突等写入完成后重查。遇到 pending、路径缺失或记录不一致，暂停常规写入，备份两侧记录并核实 git worktree list --porcelain、分支和实际修改。仅按能核实的原意图重试。不得手工删索引或用空目录冒充恢复。
 4. retained-v2 遇到主干正常前进时直接试合，不要求换代或确认基线。实际迁移工作区或按旧版单发规则更新基线时，在 review.md 记录真实迁移决定。用 workspace --action replace --generation <旧代次> --reason <决定引用> --base <新基线> --path <新目录>。保留旧目录，迁入已核实修改并重新验证。不要直接在原绑定合并其他任务分支。
+
+### 保护与恢复进度
+
+以下 workspace 参数接在带 --change、--change-root 与 --root 的命令后。保护、恢复和换代均不等于审批或流程迁移。
+
+1. 交接、主动暂停和重开时先查 `workspace --action status --json`。分别核对仓、代次、基线、reviewed、HEAD、暂存和未暂存改动、未跟踪文件及未覆盖类别。risk 为 recyclable 或 unknown 时先确认保留条件。未完成的保护或未知修改必须记录在交接中。
+2. 在原开发工作树显式选择要保护的相对路径。使用仓外 JSON 文件，例如 `{"version":1,"paths":["src/example.py"]}`，再运行 `workspace --action protect --generation <代次> --commit <当前完整提交> --input <清单文件>`。暂存与工作层分开保存，材料位于本机私有的 ~/.devflow/progress，未加密。不要选入敏感或忽略内容。核实覆盖时间、缺口及失败提示，修改后重新核对。不会自动提交、推送或清空文件。
+3. 在目标主工作树用 `workspace --action restore --generation <代次> --json` 预演。核对原分支、来源、保护点、未覆盖内容与路径。返回原回收区前须把实际选择记录在 review.md 并带 --reason 引用。明确执行时沿用相同参数并加 `--apply <plan>`。中断只重试同一次已核实操作，保留登记和原意图，有冲突先排查。
+4. 原分支可用只能证明已提交部分。若返回 gap，先复核已恢复文件、权限和暂存状态。补证或用户明确接受本次缺口并留证后，才能用 `workspace --action acknowledge --generation <代次> --apply <gap> --reason <本次决定引用>` 继续。再查 status、inspect 及原阶段检查。旧路径再次消失须重新核实，不能复用之前的决定。
+5. 试合、测试和构建分别使用新的独立目录。status 的 runs 只展示保留原因及可清理候选。未解决冲突、待移交修复、唯一制品或回执一律先保留。原尝试尚未查实，先查询并只补已核实回执，不发起新尝试。所有目标验真并逐仓封存、归档后才允许释放登记。
 
 ### 复核开发来源
 
@@ -95,6 +114,8 @@ skills:
 ```text
 reviewed <repo> <generation> <commit> <digest> <实际复核依据>
 ```
+
+换代时仅当旧树进度完整受保护且新基线与旧 HEAD 相同，才会自动移交已保护的编辑。若返回 `verify-handoff`，旧目录仍保留。先核实两代实际差异，按授权移交本项修改，再在新一代记录 `reviewed <repo> <generation> <commit> <digest> handoff <返回的 handoff 摘要> <移交核对依据>`。摘要标识原进度范围，不能替代实际核对。缺少此证据不得导出或交付。
 
 retained-v2 接着走[整版交付](#整版交付)。原工作区保存开发来源，实际发布的是试合后验收的版本。
 

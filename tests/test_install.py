@@ -4,7 +4,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-import tempfile
+from worktree_fixture import persistent_directory
 import unittest
 
 HOME = Path(__file__).resolve().parents[1]
@@ -15,7 +15,7 @@ SINGLE_RELEASE = '84e82c2120f2ff780565cee6c68ed9d0c5e96bc2'
 
 class Install(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
+        tmp = persistent_directory()
         self.addCleanup(tmp.cleanup)
         self.base = Path(tmp.name).resolve()
         self.src = self.repo("source")

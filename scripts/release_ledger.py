@@ -196,6 +196,11 @@ class Ledger:
     def _digest_json(self, data):
         return self.iso.sha(json.dumps(data, sort_keys=True).encode())
 
+    @staticmethod
+    def packet_digest(iso, packet):
+        # Retain the public single-argument flow.digest envelope used by gates.
+        return iso.sha(json.dumps([packet], sort_keys=True).encode())
+
     def _plan(self, publish, intent, outcome):
         if outcome["status"] in ("unknown", "not-executed"):
             return []
@@ -229,7 +234,7 @@ class Ledger:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.iso.save(path, entry["data"], current)
 
-    def record(self, release_id, outcome, publish):
+    def record(self, release_id, outcome, publish, *, repair=False):
         """Persist receipt and the complete write set before changing any member."""
         ensure = self.iso.ensure
         ensure(self._changes is not None, "lock target before recording a result")
@@ -247,6 +252,15 @@ class Ledger:
             writes = self._plan(publish, intent, outcome)
             record = dict(previous, outcome=outcome, complete=not writes, writes=writes,
                           history=previous["history"] + [outcome])
+            self.iso.save(path, record, previous)
+        elif repair and previous["complete"]:
+            # A verified outcome can outlive an individual portable copy. Repair
+            # just the missing entries, without appending another attempt/event.
+            writes = [entry for entry in self._plan(publish, intent, outcome)
+                      if entry["before"] != entry["after"]]
+            if not writes:
+                return previous
+            record = dict(previous, complete=False, writes=writes)
             self.iso.save(path, record, previous)
         else:
             record = previous
